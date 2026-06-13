@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createWelcomeDemoPage } from '../../src/data/demo-data';
+import * as database from '../../src/data/database';
+
+vi.mock('../../src/data/database', () => ({
+  getDB: vi.fn(),
+  generateUUID: () => 'uuid-' + Math.random().toString(36).slice(2),
+}));
 
 describe('createWelcomeDemoPage', () => {
   it('should write welcome page, nodes, edges, images, and history to the database', async () => {
@@ -14,15 +20,17 @@ describe('createWelcomeDemoPage', () => {
     const mockDb = {
       transaction: mockTransaction,
     } as any;
+    // createWelcomeDemoPage は内部で getDB() を呼ぶため、モックの db を返すようにする
+    vi.mocked(database.getDB).mockResolvedValue(mockDb);
 
-    const pageId = await createWelcomeDemoPage(mockDb);
+    const pageId = await createWelcomeDemoPage();
 
     expect(pageId).toBeDefined();
     expect(mockTransaction).toHaveBeenCalledWith(
       ['pages', 'nodes', 'edges', 'images', 'history'],
       'readwrite'
     );
-    
+
     // We expect:
     // - 1 page
     // - 11 nodes

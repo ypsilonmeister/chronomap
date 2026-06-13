@@ -1,12 +1,12 @@
-import { generateUUID } from './database';
+import { generateUUID, getDB } from './database';
 import { Page, MindMapNode, Edge, HistoryEntry } from '../types';
-import { IDBPDatabase } from 'idb';
 
 /**
  * 初回起動時のリッチなデモページ（ようこそノート）を作成します。
  * 各ノードとエッジに異なる作成日時を割り当て、タイムライン再生を可能にします。
  */
-export async function createWelcomeDemoPage(db: IDBPDatabase): Promise<string> {
+export async function createWelcomeDemoPage(): Promise<string> {
+  const db = await getDB();
   const pageId = generateUUID();
   const now = new Date();
   

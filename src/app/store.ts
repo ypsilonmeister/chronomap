@@ -3,7 +3,6 @@ import * as pageRepo from '../data/page-repo';
 import * as nodeRepo from '../data/node-repo';
 import * as edgeRepo from '../data/edge-repo';
 import { MediaManager } from '../media';
-import { getDB } from '../data/database';
 import { createWelcomeDemoPage } from '../data/demo-data';
 
 export type Listener<T> = (state: T) => void;
@@ -61,8 +60,7 @@ export class AppStore {
       this.state.currentPageId = this.state.pages[0].pageId;
     } else {
       // リッチな初期ウェルカムデモページの作成
-      const db = await getDB();
-      const demoPageId = await createWelcomeDemoPage(db);
+      const demoPageId = await createWelcomeDemoPage();
       this.state.pages = await pageRepo.getAllPages();
       this.state.pageSummaries = await pageRepo.getPageSummaries();
       this.state.currentPageId = demoPageId;
