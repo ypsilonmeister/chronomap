@@ -1,4 +1,5 @@
 import { MindMapCanvas } from '../canvas';
+import { MindMapNode, Edge } from '../types';
 import { store } from '../app/store';
 import { getHistoryByPage } from '../data/eventlog-repo';
 import { getImage } from '../data/image-repo';
@@ -252,7 +253,7 @@ export class ExportImportController {
 }
 
 // --- Helper: Markdown generation ---
-export function generateMarkdownOutline(pageTitle: string, nodes: any[], edges: any[]): string {
+export function generateMarkdownOutline(pageTitle: string, nodes: readonly MindMapNode[], edges: readonly Edge[]): string {
   const incoming = new Set(edges.map((e) => e.target));
   const roots = nodes.filter((n) => !incoming.has(n.id));
 

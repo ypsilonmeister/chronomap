@@ -26,7 +26,8 @@ export class SidebarManager {
 
     // Store に購読
     store.subscribe((state) => {
-      this.summaries = state.pageSummaries;
+      // readonly ビューから自前の可変コピーを取り出す（以降のソート等で安全に扱うため）
+      this.summaries = [...state.pageSummaries];
       this.currentPageId = state.currentPageId;
       this.render();
     });

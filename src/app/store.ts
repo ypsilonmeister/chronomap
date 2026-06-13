@@ -18,6 +18,19 @@ export interface AppState {
   syncStatus: { status: 'idle' | 'syncing' | 'authenticated' | 'error' | 'offline'; msg?: string };
 }
 
+// getState()/購読者へ公開する読み取り専用ビュー。
+// 配列・スカラーを readonly にし、ストア外からの状態ミューテーションをコンパイル時に禁止する。
+export type ReadonlyAppState = {
+  readonly pages: readonly Page[];
+  readonly pageSummaries: readonly { page: Page; nodeCount: number; nodeTexts: string[] }[];
+  readonly nodes: readonly MindMapNode[];
+  readonly edges: readonly Edge[];
+  readonly currentPageId: string | null;
+  readonly selectedNodeId: string | null;
+  readonly playbackTime: string | null;
+  readonly syncStatus: { readonly status: AppState['syncStatus']['status']; readonly msg?: string };
+};
+
 export class AppStore {
   private state: AppState = {
     pages: [],
@@ -30,13 +43,13 @@ export class AppStore {
     syncStatus: { status: 'idle' }
   };
 
-  private listeners = new Set<Listener<AppState>>();
+  private listeners = new Set<Listener<ReadonlyAppState>>();
 
-  public getState(): AppState {
+  public getState(): ReadonlyAppState {
     return this.state;
   }
 
-  public subscribe(listener: Listener<AppState>): () => void {
+  public subscribe(listener: Listener<ReadonlyAppState>): () => void {
     this.listeners.add(listener);
     // 即座に現在の状態を通知する
     listener(this.state);
