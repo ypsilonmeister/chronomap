@@ -205,23 +205,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   canvasManager.onRadialSwipe = (clientX, clientY) => radialMenuManager.updateHighlight(clientX, clientY);
   canvasManager.onRadialRelease = () => radialMenuManager.executeActiveAction();
 
-  // Store Subscribe
-  let lastCurrentPageId: string | null = null;
-  let lastTimelinePageId: string | null = null;
-  let lastTimelineNodeCount = 0;
-  let lastSyncStatus: string | null = null;
+  // Store subscriptions（関心ごとに分割: 旧 god subscriber を廃止）
 
-  store.subscribe(async (state) => {
-    const pageId = state.currentPageId;
-    const isPast = state.playbackTime !== null;
-    const titleVal = currentPageTitleInput.value;
-
-    // Page ID changes
-    if (pageId !== lastCurrentPageId) {
-      const oldPageId = lastCurrentPageId;
-      lastCurrentPageId = pageId;
+  // ページ変更
+  store.subscribeSelector(
+    (s) => s.currentPageId,
+    (pageId, prevPageId) => {
+      const oldPageId = prevPageId ?? null;
       if (pageId) {
-        const page = state.pages.find(p => p.pageId === pageId);
+        const page = store.getState().pages.find((p) => p.pageId === pageId);
+        const titleVal = currentPageTitleInput.value;
         if (page && page.title !== titleVal && document.activeElement !== currentPageTitleInput) {
           currentPageTitleInput.value = page.title;
           currentPageTitleInput.disabled = false;
@@ -237,41 +230,50 @@ document.addEventListener('DOMContentLoaded', async () => {
       nodeEditor.removeInlineTextarea();
       nodeEditor.stopSpeechRecognition();
     }
+  );
 
-    // Disabled states
-    undoBtn.disabled = isPast || !commandStack.canUndo();
-    redoBtn.disabled = isPast || !commandStack.canRedo();
-    alignBtn.disabled = isPast;
-    currentPageTitleInput.disabled = isPast;
-    const newPageBtn = document.getElementById('new-page-btn') as HTMLButtonElement;
-    if (newPageBtn) newPageBtn.disabled = isPast;
+  // 再生モード (playbackTime) に応じた disabled 状態と後始末
+  store.subscribeSelector(
+    (s) => s.playbackTime,
+    (playbackTime) => {
+      const isPast = playbackTime !== null;
+      undoBtn.disabled = isPast || !commandStack.canUndo();
+      redoBtn.disabled = isPast || !commandStack.canRedo();
+      alignBtn.disabled = isPast;
+      currentPageTitleInput.disabled = isPast;
+      const newPageBtn = document.getElementById('new-page-btn') as HTMLButtonElement;
+      if (newPageBtn) newPageBtn.disabled = isPast;
 
-    if (isPast) {
-      nodeEditor.removeInlineTextarea();
-      radialMenuManager.hide();
-      nodeEditor.stopSpeechRecognition();
+      if (isPast) {
+        nodeEditor.removeInlineTextarea();
+        radialMenuManager.hide();
+        nodeEditor.stopSpeechRecognition();
+      }
     }
+  );
 
-    // Playback timeline update
-    if (pageId && (pageId !== lastTimelinePageId || state.nodes.length !== lastTimelineNodeCount)) {
-      lastTimelinePageId = pageId;
-      lastTimelineNodeCount = state.nodes.length;
-      const isPlaying = playbackManager.getIsPlaying();
-      await playbackManager.initPage(pageId);
-      if (isPlaying) playbackManager.play();
-    } else if (!pageId && lastTimelinePageId !== null) {
-      lastTimelinePageId = null;
-      lastTimelineNodeCount = 0;
-      await playbackManager.initPage('');
-    }
+  // タイムライン再構築（ページ or ノード数の変化時）
+  store.subscribeSelector(
+    (s) => ({ pageId: s.currentPageId, nodeCount: s.nodes.length }),
+    async (sel) => {
+      if (sel.pageId) {
+        const isPlaying = playbackManager.getIsPlaying();
+        await playbackManager.initPage(sel.pageId);
+        if (isPlaying) playbackManager.play();
+      } else {
+        await playbackManager.initPage('');
+      }
+    },
+    (a, b) => a.pageId === b.pageId && a.nodeCount === b.nodeCount
+  );
 
-    // Sync status update delegate
-    const { status, msg } = state.syncStatus;
-    if (status !== lastSyncStatus) {
-      lastSyncStatus = status;
-      syncController.updateUI(status, msg);
+  // 同期ステータス表示
+  store.subscribeSelector(
+    (s) => s.syncStatus.status,
+    (status) => {
+      syncController.updateUI(status, store.getState().syncStatus.msg);
     }
-  });
+  );
 
   // Initialization
   console.log('Initializing sync manager...');

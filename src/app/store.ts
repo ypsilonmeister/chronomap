@@ -58,6 +58,26 @@ export class AppStore {
     };
   }
 
+  // セレクタで選んだ値が変化したときだけ listener を呼ぶ購読。
+  // subscribe() は登録時に即時発火するため、初回は必ず1回呼ばれる（prev は undefined）。
+  public subscribeSelector<T>(
+    selector: (s: ReadonlyAppState) => T,
+    listener: (value: T, prev: T | undefined) => void,
+    isEqual: (a: T, b: T) => boolean = Object.is
+  ): () => void {
+    let prev: T | undefined;
+    let hasPrev = false;
+    return this.subscribe((state) => {
+      const next = selector(state);
+      if (!hasPrev || !isEqual(prev as T, next)) {
+        const old = hasPrev ? prev : undefined;
+        prev = next;
+        hasPrev = true;
+        listener(next, old);
+      }
+    });
+  }
+
   private notify() {
     for (const listener of this.listeners) {
       listener(this.state);
