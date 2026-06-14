@@ -41,11 +41,16 @@ export interface Edge {
   deleted?: boolean;    // 論理削除フラグ
 }
 
+// 各 action は単一のペイロード形状を持つ（曖昧なユニオンを排除）。
+// 旧データ（永続化/同期済み）は create_node に {nodes,edges}、move_node に {positions} を
+// 含む場合があり、その読み取り互換は page-repo.ts の mapHistoryPayload 側で吸収する。
 export type HistoryPayloadMap = {
-  create_node: { node: MindMapNode; parentNodeId: string | null } | { nodes: MindMapNode[]; edges: Edge[] };
+  create_node: { node: MindMapNode; parentNodeId: string | null };
+  restore_nodes: { nodes: MindMapNode[]; edges: Edge[] };
   update_node: { nodeId: string; text?: string; media?: Partial<NodeMedia>; color?: string };
-  delete_node: { nodeId: string } | { nodeId: string; cascadeIds: string[] };
-  move_node: { nodeId: string; position: Position } | { positions: [string, Position][] };
+  delete_node: { nodeId: string; cascadeIds?: string[] };
+  move_node: { nodeId: string; position: Position };
+  move_nodes: { positions: [string, Position][] };
   update_page_title: { title: string };
   create_edge: { edge: Edge };
   delete_edge: { edgeId: string };

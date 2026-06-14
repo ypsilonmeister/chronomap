@@ -376,7 +376,7 @@ export class DeleteNodeCommand implements Command {
       await eventlogRepo.addHistory({
         pageId: this.pageId,
         timestamp: now,
-        action: 'create_node',
+        action: 'restore_nodes',
         payload: {
           nodes: this.deletedNodes,
           edges: this.deletedEdges
@@ -391,7 +391,7 @@ export class DeleteNodeCommand implements Command {
       await eventlogRepo.addHistory({
         pageId: this.pageId,
         timestamp: now,
-        action: 'create_node',
+        action: 'restore_nodes',
         payload: {
           nodes: this.deletedNodes,
           edges: this.deletedEdges
@@ -421,7 +421,7 @@ export class AlignNodesCommand implements Command {
     await eventlogRepo.addHistory({
       pageId: this.pageId,
       timestamp: new Date().toISOString(),
-      action: 'move_node',
+      action: 'move_nodes',
       payload: {
         positions: Array.from(this.newPositions.entries())
       }
@@ -434,7 +434,7 @@ export class AlignNodesCommand implements Command {
     await eventlogRepo.addHistory({
       pageId: this.pageId,
       timestamp: new Date().toISOString(),
-      action: 'move_node',
+      action: 'move_nodes',
       payload: {
         positions: Array.from(this.originalPositions.entries())
       }

@@ -104,7 +104,7 @@ describe('mapHistoryPayload', () => {
     expect(result.cascadeIds).toContain('new-child');
   });
 
-  it('should map move_node payload with positions list', () => {
+  it('should map move_node payload with positions list (legacy action name)', () => {
     const payload = {
       positions: [
         ['old-root', { x: 10, y: 20 }],
@@ -116,5 +116,53 @@ describe('mapHistoryPayload', () => {
 
     expect(result.positions[0][0]).toBe('new-root');
     expect(result.positions[1][0]).toBe('new-child');
+  });
+
+  it('should map move_nodes payload with positions list (new action name)', () => {
+    const payload = {
+      positions: [
+        ['old-root', { x: 10, y: 20 }],
+        ['old-child', { x: 30, y: 40 }]
+      ]
+    };
+
+    const result = mapHistoryPayload('move_nodes', payload, nodeIdMap, newPageId);
+
+    expect(result.positions[0][0]).toBe('new-root');
+    expect(result.positions[1][0]).toBe('new-child');
+  });
+
+  it('should map restore_nodes payload (new action name) remapping nodes and edges', () => {
+    const payload = {
+      nodes: [
+        { id: 'old-root', text: 'Root', media: { hasImage: false, imageRef: '' } },
+        { id: 'old-child', text: 'Child', media: { hasImage: false, imageRef: '' } }
+      ],
+      edges: [
+        { id: 'e1', source: 'old-root', target: 'old-child' }
+      ]
+    };
+
+    const result = mapHistoryPayload('restore_nodes', payload, nodeIdMap, newPageId);
+
+    expect(result.nodes[0].id).toBe('new-root');
+    expect(result.nodes[1].id).toBe('new-child');
+    expect(result.nodes[0].pageId).toBe(newPageId);
+    expect(result.edges[0].source).toBe('new-root');
+    expect(result.edges[0].target).toBe('new-child');
+  });
+
+  it('should still remap legacy create_node payload that carries nodes/edges (backward compat)', () => {
+    const payload = {
+      nodes: [
+        { id: 'old-root', text: 'Root', media: { hasImage: false, imageRef: '' } }
+      ],
+      edges: [] as any[]
+    };
+
+    const result = mapHistoryPayload('create_node', payload, nodeIdMap, newPageId);
+
+    expect(result.nodes[0].id).toBe('new-root');
+    expect(result.nodes[0].pageId).toBe(newPageId);
   });
 });

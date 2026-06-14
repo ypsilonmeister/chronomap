@@ -372,7 +372,7 @@ export function mapHistoryPayload(action: string, payload: any, nodeIdMap: Map<s
     };
   };
 
-  if (action === 'create_node') {
+  if (action === 'create_node' || action === 'restore_nodes') {
     if (p.node) {
       p.node = mapNode(p.node);
       p.parentNodeId = p.parentNodeId ? (nodeIdMap.get(p.parentNodeId) || p.parentNodeId) : null;
@@ -392,7 +392,7 @@ export function mapHistoryPayload(action: string, payload: any, nodeIdMap: Map<s
     if (Array.isArray(p.cascadeIds)) {
       p.cascadeIds = p.cascadeIds.map((id: string) => nodeIdMap.get(id) || id);
     }
-  } else if (action === 'move_node') {
+  } else if (action === 'move_node' || action === 'move_nodes') {
     if (p.nodeId) {
       p.nodeId = nodeIdMap.get(p.nodeId) || p.nodeId;
     } else if (Array.isArray(p.positions)) {
