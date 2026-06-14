@@ -20,6 +20,8 @@ export interface AppState {
 
 // getState()/購読者へ公開する読み取り専用ビュー。
 // 配列・スカラーを readonly にし、ストア外からの状態ミューテーションをコンパイル時に禁止する。
+// なお保証は浅い（トップレベルの再代入・push 等を防ぐ）。要素オブジェクト内部
+// （例: nodes[i].text）の変更は型では防げないため、ストア外で書き換えないこと。
 export type ReadonlyAppState = {
   readonly pages: readonly Page[];
   readonly pageSummaries: readonly { page: Page; nodeCount: number; nodeTexts: string[] }[];

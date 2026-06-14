@@ -2,7 +2,10 @@ import { getDB, generateUUID } from './database';
 import { HistoryEntry } from '../types';
 
 /**
- * タイムライン再生用の操作履歴（HistoryEntry）を追加します。
+ * 操作履歴（HistoryEntry）を追加します。
+ * 履歴はエクスポート/インポートとクラウド同期のマージ（entryId 単位）で利用される。
+ * タイムライン再生はこの履歴ではなくノードの createdAt/updatedAt から再構成するため、
+ * action 名には依存しない（page-repo.ts の mapHistoryPayload のみが action を参照する）。
  * entryId は自動生成されます。
  */
 export async function addHistory(entry: Omit<HistoryEntry, 'id' | 'entryId'>): Promise<void> {
