@@ -67,4 +67,44 @@ describe('layout algorithm', () => {
     if (diff > Math.PI) diff = 2 * Math.PI - diff;
     expect(diff).toBeCloseTo(Math.PI, 1);
   });
+
+  it('runAutoLayout should never produce overlapping nodes, even with many large children', () => {
+    // ルートに大きめのサイズの子ノードを多数ぶら下げ、放射状配置だけでは重なる状況を作る
+    const manyNodes: MindMapNode[] = [rootNode];
+    const manyEdges: Edge[] = [];
+    const CHILD_COUNT = 12;
+    for (let i = 0; i < CHILD_COUNT; i++) {
+      manyNodes.push({
+        id: `c${i}`,
+        pageId: 'page1',
+        text: `Child ${i}`,
+        media: { hasImage: false, imageRef: '', hasAudio: false, audioRef: '' },
+        position: { x: 0, y: 0 },
+        createdAt: '2026-06-12T00:00:00Z',
+        updatedAt: '2026-06-12T00:00:00Z',
+      });
+      manyEdges.push({ id: `e${i}`, pageId: 'page1', source: 'root', target: `c${i}`, createdAt: '2026-06-12T00:00:00Z' });
+    }
+
+    // 大きめの固定サイズを返す measureNode（重なりを誘発しやすくする）
+    const measureNode = () => ({ width: 200, height: 100 });
+
+    const outPositions = new Map<string, Position>();
+    runAutoLayout(manyNodes, manyEdges, rootNode, outPositions, measureNode);
+
+    // 全ノードペアについて矩形（サイズのみ、余白は含めず厳密な重なりを検査）が重ならないことを確認
+    const ids = manyNodes.map((n) => n.id);
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const pa = outPositions.get(ids[i])!;
+        const pb = outPositions.get(ids[j])!;
+        const sa = measureNode();
+        const sb = measureNode();
+        const overlapX = sa.width / 2 + sb.width / 2 - Math.abs(pb.x - pa.x);
+        const overlapY = sa.height / 2 + sb.height / 2 - Math.abs(pb.y - pa.y);
+        const overlapping = overlapX > 0 && overlapY > 0;
+        expect(overlapping, `nodes ${ids[i]} and ${ids[j]} overlap`).toBe(false);
+      }
+    }
+  });
 });

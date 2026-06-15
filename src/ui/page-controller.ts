@@ -48,7 +48,8 @@ export class PageController {
 
     const newPositions = new Map<string, Position>();
     const nodesCopy = nodes.map((n) => ({ ...n, position: { ...n.position } }));
-    runAutoLayout(nodesCopy, edges, rootNode, newPositions);
+    // 実際の描画サイズを渡し、可変サイズのノード同士が重ならないようにする
+    runAutoLayout(nodesCopy, edges, rootNode, newPositions, (n) => canvasManager.calculateNodeSize(n));
 
     await this.commandStack.execute(
       new AlignNodesCommand(pageId, newPositions)

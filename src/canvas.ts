@@ -1,5 +1,6 @@
 import { MindMapNode, Edge, Position } from './types';
 import { store } from './app/store';
+import { getChildNodeSide } from './domain/node-placement';
 
 export class MindMapCanvas {
   private canvas: HTMLCanvasElement;
@@ -37,6 +38,19 @@ export class MindMapCanvas {
   private isDirty = true;
   private imageCache = new Map<string, HTMLImageElement>();
   private currentPlaybackTime: string | null = null;
+
+  // アニメーション層
+  // 各ノードの「描画中の状態」。position は node.position へ ease 補間し、appear は出現進捗(0→1)。
+  private nodeAnim = new Map<string, { node: MindMapNode; x: number; y: number; appear: number }>();
+  // 消滅中（削除・再生で巻き戻し）のゴースト。appear を 1→0 へ減衰させてフェードアウトする。
+  private dyingNodes: { node: MindMapNode; x: number; y: number; appear: number }[] = [];
+  private isAnimating = false;
+  private lastFrameTime = 0;
+  private animReady = false; // ページ初期化後の最初の表示で全ノードをスナップさせるためのフラグ
+  // アニメーション定数
+  private readonly POS_SMOOTH = 14;      // 位置補間の速さ（大きいほど機敏）
+  private readonly APPEAR_DUR = 0.28;    // 出現アニメの長さ（秒）
+  private readonly DISAPPEAR_DUR = 0.2;  // 消滅アニメの長さ（秒）
   private longTapTimer: number | null = null;
   private isSwipeSelecting = false;
   private sizeCache = new Map<string, { width: number; height: number; text: string; hasImage: boolean; imageRef: string; imageComplete: boolean; isRoot: boolean }>();
@@ -81,6 +95,8 @@ export class MindMapCanvas {
       const pageIdChanged = state.currentPageId !== (this.nodes[0]?.pageId || null);
       if (pageIdChanged) {
         this.sizeCache.clear();
+        // ページ切替時はアニメーションせず即座に最終状態へ（全ノードが飛んでくるのを防ぐ）
+        this.animReady = false;
       }
       this.nodes = state.nodes as MindMapNode[];
       this.edges = state.edges as Edge[];
@@ -156,9 +172,11 @@ export class MindMapCanvas {
     if (!node || this.currentPlaybackTime) return false;
 
     const size = this.calculateNodeSize(node);
-    const btnX = node.position.x + size.width / 2 + this.PLUS_BTN_OFFSET_X;
+    const side = this.getChildButtonSide(nodeId);
+    const nodeEdgeX = side === 1 ? node.position.x + size.width / 2 : node.position.x - size.width / 2;
+    const btnX = nodeEdgeX + side * this.PLUS_BTN_OFFSET_X;
     const btnY = node.position.y;
-    
+
     const dist = Math.hypot(worldPos.x - btnX, worldPos.y - btnY);
     return dist <= this.PLUS_BTN_RADIUS;
   }
@@ -358,14 +376,113 @@ export class MindMapCanvas {
 
   // レンダリングループの開始
   private startRenderLoop() {
-    const loop = () => {
-      if (this.isDirty) {
+    const loop = (now: number) => {
+      const dt = this.lastFrameTime ? Math.min((now - this.lastFrameTime) / 1000, 0.05) : 0;
+      this.lastFrameTime = now;
+
+      // 状態変化（isDirty）またはアニメーション継続中のみ再描画する
+      if (this.isDirty || this.isAnimating) {
+        this.updateAnimations(dt);
         this.render();
         this.isDirty = false;
       }
       requestAnimationFrame(loop);
     };
     requestAnimationFrame(loop);
+  }
+
+  // ===== アニメーション =====
+
+  // ノードの描画上の中心座標を返す（アニメ補間中はその位置、なければ実座標）
+  private renderPos(node: MindMapNode): Position {
+    const a = this.nodeAnim.get(node.id);
+    return a ? { x: a.x, y: a.y } : { ...node.position };
+  }
+
+  // 現在表示中の全ノードを最終状態にスナップ（ページ切替・初期表示でアニメさせないため）
+  private snapAnimations() {
+    this.nodeAnim.clear();
+    this.dyingNodes = [];
+    for (const node of this.filteredNodes) {
+      this.nodeAnim.set(node.id, { node, x: node.position.x, y: node.position.y, appear: 1 });
+    }
+    this.animReady = true;
+    this.isAnimating = false;
+  }
+
+  // 出現進捗を散らかさず気持ちよく見せるためのイージング（軽いオーバーシュート）
+  private easeOutBack(t: number): number {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  // appear 進捗 → 描画スケール / 不透明度
+  private appearToScale(appear: number): number {
+    return 0.5 + 0.5 * this.easeOutBack(Math.max(0, Math.min(1, appear)));
+  }
+  private appearToAlpha(appear: number): number {
+    return Math.max(0, Math.min(1, appear * 2));
+  }
+
+  // 毎フレームのアニメーション状態更新
+  private updateAnimations(dt: number) {
+    // ページ初期化直後などはスナップ済み。まだ一度も用意されていなければスナップする。
+    if (!this.animReady) {
+      this.snapAnimations();
+      return;
+    }
+
+    const visible = new Map<string, MindMapNode>();
+    for (const n of this.filteredNodes) visible.set(n.id, n);
+
+    // 新規出現ノードのエントリ作成（親が既に画面上にあれば親位置からスライドさせる）
+    for (const node of this.filteredNodes) {
+      if (this.nodeAnim.has(node.id)) {
+        this.nodeAnim.get(node.id)!.node = node; // 最新のノード参照に更新
+        continue;
+      }
+      const parentEdge = this.edges.find((e) => e.target === node.id);
+      const parentAnim = parentEdge ? this.nodeAnim.get(parentEdge.source) : undefined;
+      const start = parentAnim ? { x: parentAnim.x, y: parentAnim.y } : { x: node.position.x, y: node.position.y };
+      this.nodeAnim.set(node.id, { node, x: start.x, y: start.y, appear: 0 });
+    }
+
+    // 非表示になったノードを消滅アニメへ移行
+    for (const [id, a] of this.nodeAnim) {
+      if (!visible.has(id)) {
+        this.dyingNodes.push({ node: a.node, x: a.x, y: a.y, appear: a.appear });
+        this.nodeAnim.delete(id);
+      }
+    }
+
+    let active = false;
+
+    for (const a of this.nodeAnim.values()) {
+      const target = a.node.position;
+      if (a.node.id === this.draggedNodeId) {
+        // ドラッグ中のノードはカーソルに即追従（補間しない）
+        a.x = target.x;
+        a.y = target.y;
+      } else {
+        const k = 1 - Math.exp(-dt * this.POS_SMOOTH);
+        a.x += (target.x - a.x) * k;
+        a.y += (target.y - a.y) * k;
+        if (Math.hypot(target.x - a.x, target.y - a.y) > 0.5) active = true;
+      }
+      if (a.appear < 1) {
+        a.appear = Math.min(1, a.appear + dt / this.APPEAR_DUR);
+        active = true;
+      }
+    }
+
+    for (const d of this.dyingNodes) {
+      d.appear -= dt / this.DISAPPEAR_DUR;
+    }
+    this.dyingNodes = this.dyingNodes.filter((d) => d.appear > 0);
+    if (this.dyingNodes.length > 0) active = true;
+
+    this.isAnimating = active;
   }
 
   // メイン描画処理
@@ -412,10 +529,13 @@ export class MindMapCanvas {
     const sourceSize = this.calculateNodeSize(sourceNode);
     const targetSize = this.calculateNodeSize(targetNode);
 
-    const sx = sourceNode.position.x;
-    const sy = sourceNode.position.y;
-    const tx = targetNode.position.x;
-    const ty = targetNode.position.y;
+    // エッジ端点もアニメーション中の補間位置に追従させ、ノード移動と一体で動かす
+    const sPos = this.renderPos(sourceNode);
+    const tPos = this.renderPos(targetNode);
+    const sx = sPos.x;
+    const sy = sPos.y;
+    const tx = tPos.x;
+    const ty = tPos.y;
 
     const sPoints = [
       { x: sx - sourceSize.width / 2, y: sy, direction: 'left' },
@@ -585,37 +705,72 @@ export class MindMapCanvas {
 
   // ノードの描画
   private drawNodes(canvasWidth: number, canvasHeight: number) {
+    // 表示中のノード（アニメ補間位置で描画）
+    for (const node of this.filteredNodes) {
+      const a = this.nodeAnim.get(node.id);
+      const cx = a ? a.x : node.position.x;
+      const cy = a ? a.y : node.position.y;
+      const appear = a ? a.appear : 1;
+      this.drawNode(node, cx, cy, appear, false, canvasWidth, canvasHeight);
+    }
+
+    // 消滅中のゴースト（削除・再生の巻き戻しでフェードアウト）
+    for (const d of this.dyingNodes) {
+      this.drawNode(d.node, d.x, d.y, d.appear, true, canvasWidth, canvasHeight);
+    }
+  }
+
+  // 単一ノードの描画。cx/cy は描画中心、appear は出現進捗、isGhost は消滅中ゴースト。
+  private drawNode(
+    node: MindMapNode,
+    cx: number,
+    cy: number,
+    appear: number,
+    isGhost: boolean,
+    canvasWidth: number,
+    canvasHeight: number
+  ) {
     const halfW = canvasWidth / 2;
     const halfH = canvasHeight / 2;
 
-    for (const node of this.filteredNodes) {
-      const size = this.calculateNodeSize(node);
-      const rx = node.position.x - size.width / 2;
-      const ry = node.position.y - size.height / 2;
+    const size = this.calculateNodeSize(node);
+    const rx = cx - size.width / 2;
+    const ry = cy - size.height / 2;
 
-      // --- Culling (画面外描画スキップ) ---
-      // ワールド座標からスクリーン座標への変換
-      const screenX = (node.position.x * this.scale) + halfW + this.offsetX;
-      const screenY = (node.position.y * this.scale) + halfH + this.offsetY;
-      const screenW = size.width * this.scale;
-      const screenH = size.height * this.scale;
+    // --- Culling (画面外描画スキップ) ---
+    // ワールド座標からスクリーン座標への変換
+    const screenX = (cx * this.scale) + halfW + this.offsetX;
+    const screenY = (cy * this.scale) + halfH + this.offsetY;
+    const screenW = size.width * this.scale;
+    const screenH = size.height * this.scale;
 
-      if (
-        screenX + screenW / 2 + 100 < 0 || 
-        screenX - screenW / 2 - 100 > canvasWidth ||
-        screenY + screenH / 2 + 100 < 0 || 
-        screenY - screenH / 2 - 100 > canvasHeight
-      ) {
-        continue; // 画面外なら描画しない
-      }
+    if (
+      screenX + screenW / 2 + 100 < 0 ||
+      screenX - screenW / 2 - 100 > canvasWidth ||
+      screenY + screenH / 2 + 100 < 0 ||
+      screenY - screenH / 2 - 100 > canvasHeight
+    ) {
+      return; // 画面外なら描画しない
+    }
 
-      const isSelected = node.id === this.selectedNodeId;
-      const isHovered = node.id === this.hoveredNodeId;
-      const isRoot = !this.edgeTargets.has(node.id);
+    // ゴーストは選択・ホバー状態を持たない
+    const isSelected = !isGhost && node.id === this.selectedNodeId;
+    const isHovered = !isGhost && node.id === this.hoveredNodeId;
+    const isRoot = !this.edgeTargets.has(node.id);
 
-      this.ctx.save();
-      // Node Color variables
-      const nodeColor = node.color || 'default';
+    this.ctx.save();
+
+    // 出現/消滅アニメーション: 中心を基準に拡大縮小しつつ不透明度を変化させる
+    const animScale = this.appearToScale(appear);
+    this.ctx.globalAlpha = this.appearToAlpha(appear);
+    if (animScale !== 1) {
+      this.ctx.translate(cx, cy);
+      this.ctx.scale(animScale, animScale);
+      this.ctx.translate(-cx, -cy);
+    }
+
+    // Node Color variables
+    const nodeColor = node.color || 'default';
 
       // 1. シャドウ (選択中またはホバー中は強めに、ノードカラーに応じた発光色を適用)
       let shadowCol = 'rgba(0, 0, 0, 0.4)';
@@ -741,7 +896,7 @@ export class MindMapCanvas {
           this.ctx.fillStyle = '#64748b';
           this.ctx.font = '10px "Inter"';
           this.ctx.textAlign = 'center';
-          this.ctx.fillText('Loading image...', node.position.x, currentY + imgHeight / 2);
+          this.ctx.fillText('Loading image...', cx, currentY + imgHeight / 2);
           currentY += imgHeight + 8;
         }
       }
@@ -776,16 +931,23 @@ export class MindMapCanvas {
 
       // 6. ホバー時に「＋」派生ボタンを描画
       if (isHovered && !this.currentPlaybackTime) {
-        this.drawPlusButton(rx + size.width, node.position.y);
+        const side = this.getChildButtonSide(node.id);
+        const nodeEdgeX = side === 1 ? rx + size.width : rx;
+        this.drawPlusButton(nodeEdgeX, cy, side);
       }
 
-      this.ctx.restore();
-    }
+    this.ctx.restore();
+  }
+
+  // 子ノードが追加される側（1=右, -1=左）を返す。
+  // 実際の配置（calculateChildNodePosition）と同じ判定を共有し、ボタンの向きと一致させる。
+  private getChildButtonSide(nodeId: string): 1 | -1 {
+    return getChildNodeSide(nodeId, this.nodes, this.edges);
   }
 
   // ＋ボタンの描画
-  private drawPlusButton(x: number, y: number) {
-    const btnX = x + this.PLUS_BTN_OFFSET_X;
+  private drawPlusButton(nodeEdgeX: number, y: number, side: 1 | -1) {
+    const btnX = nodeEdgeX + side * this.PLUS_BTN_OFFSET_X;
     const isBtnHovered = this.isHoveringPlusBtn;
 
     this.ctx.save();
@@ -1076,9 +1238,11 @@ export class MindMapCanvas {
       // プラスボタンの上にホバーしているか
       if (hitNode.id === this.hoveredNodeId && !this.currentPlaybackTime) {
         const size = this.calculateNodeSize(hitNode);
-        const btnX = hitNode.position.x + size.width / 2 + this.PLUS_BTN_OFFSET_X;
+        const side = this.getChildButtonSide(hitNode.id);
+        const nodeEdgeX = side === 1 ? hitNode.position.x + size.width / 2 : hitNode.position.x - size.width / 2;
+        const btnX = nodeEdgeX + side * this.PLUS_BTN_OFFSET_X;
         const btnY = hitNode.position.y;
-        
+
         const dist = Math.hypot(worldPos.x - btnX, worldPos.y - btnY);
         this.isHoveringPlusBtn = dist <= this.PLUS_BTN_RADIUS;
       } else {
@@ -1407,10 +1571,14 @@ export class MindMapCanvas {
 
       // 判定にプラスボタンも含む
       const isHovered = node.id === this.hoveredNodeId;
-      const rightBoundary = rx + size.width + (isHovered && !this.currentPlaybackTime ? this.PLUS_BTN_OFFSET_X + this.PLUS_BTN_RADIUS : 0);
+      const btnActive = isHovered && !this.currentPlaybackTime;
+      const btnSide = btnActive ? this.getChildButtonSide(node.id) : 1;
+      const btnExtension = btnActive ? this.PLUS_BTN_OFFSET_X + this.PLUS_BTN_RADIUS : 0;
+      const leftBoundary = rx - (btnActive && btnSide === -1 ? btnExtension : 0);
+      const rightBoundary = rx + size.width + (btnActive && btnSide === 1 ? btnExtension : 0);
 
       if (
-        worldPos.x >= rx &&
+        worldPos.x >= leftBoundary &&
         worldPos.x <= rightBoundary &&
         worldPos.y >= ry &&
         worldPos.y <= ry + size.height

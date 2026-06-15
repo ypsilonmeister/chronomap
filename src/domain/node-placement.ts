@@ -2,6 +2,32 @@ import { MindMapNode, Edge, Position } from '../types';
 import { getChildren, findRootNode, isRootNode } from './graph';
 
 /**
+ * 親ノードに新しく追加する子ノードが配置される側を返します（1 = 右, -1 = 左）。
+ * 子ノードの実際の配置（calculateChildNodePosition）と、UI 上の追加ボタンの表示方向が
+ * 常に一致するよう、この判定を唯一の真実として両者から参照します。
+ */
+export function getChildNodeSide(
+  parentNodeId: string,
+  nodes: readonly MindMapNode[],
+  edges: readonly Edge[]
+): 1 | -1 {
+  const parentNode = nodes.find((n) => n.id === parentNodeId);
+  if (!parentNode) return 1;
+
+  if (isRootNode(parentNodeId, edges)) {
+    // 親がルートの場合、左右の既存の子ノード数を比較して少ない方に配置する
+    const children = getChildren(parentNodeId, nodes, edges);
+    const rightChildrenCount = children.filter((c) => c.position.x > parentNode.position.x).length;
+    const leftChildrenCount = children.filter((c) => c.position.x < parentNode.position.x).length;
+    return rightChildrenCount > leftChildrenCount ? -1 : 1;
+  } else {
+    // 親がルート以外の場合、親と同じ側に配置する
+    const rootNode = findRootNode(nodes, edges);
+    return rootNode && parentNode.position.x < rootNode.position.x ? -1 : 1;
+  }
+}
+
+/**
  * 新しく追加する子ノードの初期座標を計算します。
  * 親ノードの左右いずれか空いている側に、かつ他の子ノードと重ならないようにオフセットを適用します。
  */
@@ -13,28 +39,8 @@ export function calculateChildNodePosition(
   const parentNode = nodes.find((n) => n.id === parentNodeId);
   if (!parentNode) return null;
 
-  const isParentRoot = isRootNode(parentNodeId, edges);
   const children = getChildren(parentNodeId, nodes, edges);
-
-  let side = 1; // 1 = right, -1 = left
-  if (isParentRoot) {
-    // 親がルートの場合、左右の既存の子ノード数を比較して少ない方に配置する
-    const rightChildrenCount = children.filter((c) => c.position.x > parentNode.position.x).length;
-    const leftChildrenCount = children.filter((c) => c.position.x < parentNode.position.x).length;
-    if (rightChildrenCount > leftChildrenCount) {
-      side = -1;
-    } else {
-      side = 1;
-    }
-  } else {
-    // 親がルート以外の場合、親と同じ側に配置する
-    const rootNode = findRootNode(nodes, edges);
-    if (rootNode && parentNode.position.x < rootNode.position.x) {
-      side = -1;
-    } else {
-      side = 1;
-    }
-  }
+  const side = getChildNodeSide(parentNodeId, nodes, edges);
 
   const newX = parentNode.position.x + side * 240;
 
