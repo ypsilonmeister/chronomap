@@ -1,5 +1,31 @@
-import { store } from './app/store';
+import { store, ReadonlyAppState } from './app/store';
 import { createIcons, Play, Pause } from 'lucide';
+import { playbackTimeFor } from './timeline/timeline-end';
+
+export type TimelineRange = { min: number; max: number };
+export type TimelineMode = 'replay' | 'legacy';
+
+/**
+ * 従来の再生範囲（生存ノードの createdAt〜updatedAt と生存エッジの createdAt）。
+ * 履歴インデックスの構築前と、構築に失敗したときのフォールバックに使う。
+ */
+export function legacyRangeFromState(state: ReadonlyAppState): TimelineRange | null {
+  if (state.nodes.length === 0) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const node of state.nodes) {
+    const created = new Date(node.createdAt).getTime();
+    const updated = new Date(node.updatedAt).getTime();
+    if (created < min) min = created;
+    if (updated > max) max = updated;
+  }
+  for (const edge of state.edges) {
+    const created = new Date(edge.createdAt).getTime();
+    if (created < min) min = created;
+    if (created > max) max = created;
+  }
+  return Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
+}
 
 export class PlaybackManager {
   // DOM
@@ -8,6 +34,7 @@ export class PlaybackManager {
   private currentTimeText: HTMLSpanElement;
   private maxTimeText: HTMLSpanElement;
   private speedSelect: HTMLSelectElement;
+  private modeBadge: HTMLElement | null;
   private targetDurationSeconds = 30;
   private lastFrameTime = 0;
   private animationFrameId: number | null = null;
@@ -24,6 +51,7 @@ export class PlaybackManager {
     this.currentTimeText = document.getElementById('current-time-text') as HTMLSpanElement;
     this.maxTimeText = document.getElementById('max-time-text') as HTMLSpanElement;
     this.speedSelect = document.getElementById('speed-select') as HTMLSelectElement;
+    this.modeBadge = document.getElementById('timeline-mode-badge');
     this.targetDurationSeconds = parseInt(this.speedSelect.value, 10) || 30;
 
     this.initEvents();
@@ -33,69 +61,70 @@ export class PlaybackManager {
     return this.isPlaying;
   }
 
-  // 対象ページの初期化
+  // 対象ページの初期化（ページが変わったときだけ呼ぶ）。
+  // 停止して右端（現在）に戻し、履歴インデックスの構築完了までは従来の範囲で動かす。
   public async initPage(pageId: string) {
     this.stop();
+    const range = pageId ? legacyRangeFromState(store.getState()) : null;
+    this.applyRange(range, 'legacy', true);
+  }
 
-    if (!pageId) {
+  /**
+   * 再生範囲を差し替える（履歴インデックスの構築完了時・同じページでデータ版が変わったとき）。
+   * 右端（現在）を表示中なら新しい右端へ追従し、過去を表示中・再生中なら現在時刻を範囲内に収めて維持する。
+   */
+  public setRange(range: TimelineRange | null, mode: TimelineMode) {
+    const atEnd = !this.isPlaying && store.getState().playbackTime === null;
+    this.applyRange(range, mode, atEnd);
+  }
+
+  private applyRange(range: TimelineRange | null, mode: TimelineMode, snapToEnd: boolean) {
+    this.updateModeBadge(range ? mode : null);
+
+    if (!range) {
+      if (this.isPlaying) this.pause();
       this.minTime = Date.now();
       this.maxTime = this.minTime;
+      this.currentTime = this.maxTime;
       this.slider.disabled = true;
       this.playBtn.disabled = true;
       this.updateTimeDisplay();
+      this.notifyTimeChange();
       return;
     }
 
-    const state = store.getState();
-    const nodes = state.nodes;
-    const edges = state.edges;
-
-    if (nodes.length === 0) {
-      this.minTime = Date.now();
-      this.maxTime = this.minTime;
-      this.slider.disabled = true;
-      this.playBtn.disabled = true;
-      this.updateTimeDisplay();
-      return;
-    }
-
-    this.slider.disabled = false;
-    this.playBtn.disabled = false;
-
-    // 時間範囲の計算 (最古の createdAt から 最新の updatedAt)
-    let minMs = Infinity;
-    let maxMs = -Infinity;
-
-    for (const node of nodes) {
-      const created = new Date(node.createdAt).getTime();
-      const updated = new Date(node.updatedAt).getTime();
-      if (created < minMs) minMs = created;
-      if (updated > maxMs) maxMs = updated;
-    }
-
-    for (const edge of edges) {
-      const created = new Date(edge.createdAt).getTime();
-      if (created < minMs) minMs = created;
-      if (created > maxMs) maxMs = created;
-    }
-
+    let { min: minMs, max: maxMs } = range;
     // 同一時刻だった場合のバッファ
     if (minMs === maxMs) {
       minMs -= 5000;
       maxMs += 5000;
     }
 
+    this.slider.disabled = false;
+    this.playBtn.disabled = false;
     this.minTime = minMs;
     this.maxTime = maxMs;
-
     this.slider.min = minMs.toString();
     this.slider.max = maxMs.toString();
-    
-    // 初期状態は現在時間 (最新)
-    this.currentTime = maxMs;
-    this.slider.value = maxMs.toString();
+
+    if (snapToEnd) {
+      this.currentTime = maxMs;
+    } else {
+      this.currentTime = Math.min(Math.max(this.currentTime, minMs), maxMs);
+    }
+    this.slider.value = this.currentTime.toString();
 
     this.updateTimeDisplay();
+    this.notifyTimeChange();
+  }
+
+  private updateModeBadge(mode: TimelineMode | null) {
+    if (!this.modeBadge) return;
+    const legacy = mode === 'legacy';
+    this.modeBadge.hidden = !legacy;
+    this.modeBadge.title = legacy
+      ? 'このページには操作履歴がないため、作成時刻での絞り込みのみ再現します（テキスト・位置・写真は現在の内容）'
+      : '';
   }
 
   // イベントリスナーの登録
@@ -188,10 +217,7 @@ export class PlaybackManager {
 
   // 時間変更通知 (Storeへの書込み)
   private notifyTimeChange() {
-    const isAtEnd = Math.abs(this.currentTime - this.maxTime) < 1000;
-    const isoString = isAtEnd ? null : new Date(this.currentTime).toISOString();
-    
-    store.setPlaybackTime(isoString);
+    store.setPlaybackTime(playbackTimeFor(this.currentTime, this.maxTime));
   }
 
   // 時刻表示テキストの更新

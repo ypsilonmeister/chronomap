@@ -107,6 +107,17 @@ export class AddNodeCommand implements Command {
         this.edge.deleted = false;
         await edgeRepo.putEdge(this.edge);
       }
+
+      // タイムライン再現のため、Redo による再出現も create_node として記録する（Issue #9）
+      await eventlogRepo.addHistory({
+        pageId: this.node.pageId,
+        timestamp: now,
+        action: 'create_node',
+        payload: {
+          node: this.node,
+          parentNodeId: this.parentNodeId
+        }
+      });
     } else {
       const nodeObj: Omit<MindMapNode, 'id' | 'createdAt' | 'updatedAt'> = {
         ...this.nodeData
@@ -366,6 +377,13 @@ export class DeleteNodeCommand implements Command {
         await edgeRepo.deleteEdge(newEdge.id);
         newEdge.deleted = true;
         newEdge.updatedAt = now;
+        // タイムライン再現のため、バイパスエッジの削除も記録する（Issue #9）
+        await eventlogRepo.addHistory({
+          pageId: this.pageId,
+          timestamp: now,
+          action: 'delete_edge',
+          payload: { edgeId: newEdge.id }
+        });
       }
 
       // 2. 元のノードとエッジを復元
@@ -561,6 +579,26 @@ export class InsertNodeOnEdgeCommand implements Command {
       this.newEdge2.deleted = false;
       this.newEdge2.updatedAt = now;
       await edgeRepo.putEdge(this.newEdge2);
+
+      // タイムライン再現のため、Redo も初回と同じ形で記録する（Issue #9）
+      await eventlogRepo.addHistory({
+        pageId: this.pageId,
+        timestamp: now,
+        action: 'delete_edge',
+        payload: { edgeId: this.edgeToSplit.id },
+      });
+      await eventlogRepo.addHistory({
+        pageId: this.pageId,
+        timestamp: now,
+        action: 'create_node',
+        payload: { node: this.node, parentNodeId: this.edgeToSplit.source },
+      });
+      await eventlogRepo.addHistory({
+        pageId: this.pageId,
+        timestamp: now,
+        action: 'create_edge',
+        payload: { edge: this.newEdge2 },
+      });
     } else {
       // 初回実行: 新規にノードとエッジを作成
       this.node = await nodeRepo.createNode({

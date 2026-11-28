@@ -7,6 +7,7 @@ import { SidebarManager } from './sidebar';
 import { MediaManager } from './media';
 import { RadialMenuManager } from './radial-menu';
 import { PlaybackManager } from './playback';
+import { ReplayController } from './timeline/replay-controller';
 import { GoogleDriveSyncManager } from './sync';
 import { store } from './app/store';
 import { isRootNode } from './domain/graph';
@@ -95,6 +96,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const radialMenuManager = new RadialMenuManager();
   const playbackManager = new PlaybackManager();
+  const replayController = new ReplayController(canvasManager, playbackManager);
   const syncManager = new GoogleDriveSyncManager();
   new SidebarManager(); // SidebarManager handles its own store subscriptions
 
@@ -252,19 +254,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   );
 
-  // タイムライン再構築（ページ or ノード数の変化時）
+  // タイムライン再構築（ページ or データ版の変化時）。
+  // テキスト・色・位置・画像の更新や同期による再読込でも dataVersion が進むので、範囲と再構成をやり直す。
+  // ページが変わったときだけ停止して右端に戻す（initPage）。同じページの版変化では現在時刻を維持する。
   store.subscribeSelector(
-    (s) => ({ pageId: s.currentPageId, nodeCount: s.nodes.length }),
-    async (sel) => {
-      if (sel.pageId) {
-        const isPlaying = playbackManager.getIsPlaying();
-        await playbackManager.initPage(sel.pageId);
-        if (isPlaying) playbackManager.play();
-      } else {
-        await playbackManager.initPage('');
+    (s) => ({ pageId: s.currentPageId, version: s.dataVersion }),
+    async (sel, prev) => {
+      const pageChanged = !prev || prev.pageId !== sel.pageId;
+      if (pageChanged) {
+        if (sel.pageId) {
+          const isPlaying = playbackManager.getIsPlaying();
+          await playbackManager.initPage(sel.pageId);
+          if (isPlaying) playbackManager.play();
+        } else {
+          await playbackManager.initPage('');
+        }
       }
+      await replayController.refresh(sel.pageId);
     },
-    (a, b) => a.pageId === b.pageId && a.nodeCount === b.nodeCount
+    (a, b) => a.pageId === b.pageId && a.version === b.version
   );
 
   // 同期ステータス表示

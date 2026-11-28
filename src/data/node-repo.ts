@@ -31,6 +31,14 @@ export async function getNodesByPage(pageId: string): Promise<MindMapNode[]> {
 }
 
 /**
+ * 指定したページの全ノードを、論理削除済みも含めて取得します（タイムライン再現用）。
+ */
+export async function getAllNodesByPage(pageId: string): Promise<MindMapNode[]> {
+  const db = await getDB();
+  return db.transaction('nodes', 'readonly').objectStore('nodes').index('pageId').getAll(pageId);
+}
+
+/**
  * 指定したIDのノード情報を更新し、ページの更新日時も更新します。
  */
 export async function updateNode(id: string, updates: Partial<Omit<MindMapNode, 'id' | 'pageId' | 'createdAt'>>): Promise<MindMapNode> {

@@ -167,6 +167,25 @@ describe('AddNodeCommand', () => {
     // updatedAt は復元時刻に更新される（生成時刻とは別物）
     expect(restored.updatedAt).not.toBe(ORIGINAL_CREATED_AT);
   });
+
+  it('redo records create_node so the timeline can replay the re-appearance (Issue #9)', async () => {
+    const media = { hasImage: false, imageRef: '', hasAudio: false, audioRef: '' };
+    const createdNode = { id: 'n1', pageId: 'page1', text: 'x', media, position: { x: 0, y: 0 }, createdAt: 'c', updatedAt: 'c' };
+    vi.mocked(nodeRepo.createNode).mockResolvedValue(createdNode as any);
+    vi.mocked(edgeRepo.createEdge).mockResolvedValue({ id: 'e1', pageId: 'page1', source: 'p', target: 'n1', createdAt: 'c' } as any);
+
+    const command = new AddNodeCommand({ pageId: 'page1', text: 'x', media, position: { x: 0, y: 0 } } as any, 'p');
+    await command.execute();
+    await command.undo();
+    vi.mocked(eventlogRepo.addHistory).mockClear();
+    await command.execute(); // Redo
+
+    expect(eventlogRepo.addHistory).toHaveBeenCalledTimes(1);
+    expect(eventlogRepo.addHistory).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'create_node',
+      payload: { node: expect.objectContaining({ id: 'n1', deleted: false }), parentNodeId: 'p' },
+    }));
+  });
 });
 
 describe('InsertNodeOnEdgeCommand', () => {
@@ -260,6 +279,30 @@ describe('InsertNodeOnEdgeCommand', () => {
     // Verify history events
     expect(eventlogRepo.addHistory).toHaveBeenCalledTimes(2);
   });
+
+  it('redo records the same events as the first execution (Issue #9)', async () => {
+    const mockEdge = { id: 'edge1', pageId: 'page1', source: 'nodeA', target: 'nodeB', createdAt: '...', deleted: false };
+    const mockNewNode = { id: 'nodeC', pageId: 'page1', text: '新規ノード', position: { x: 50, y: 50 }, createdAt: '...', updatedAt: '...' };
+    const mockNewEdge1 = { id: 'newEdge1', pageId: 'page1', source: 'nodeA', target: 'nodeC', createdAt: '...' };
+    const mockNewEdge2 = { id: 'newEdge2', pageId: 'page1', source: 'nodeC', target: 'nodeB', createdAt: '...' };
+    vi.mocked(nodeRepo.createNode).mockResolvedValue(mockNewNode as any);
+    vi.mocked(edgeRepo.createEdge)
+      .mockResolvedValueOnce(mockNewEdge1 as any)
+      .mockResolvedValueOnce(mockNewEdge2 as any);
+
+    const command = new InsertNodeOnEdgeCommand('page1', mockEdge as any, { x: 50, y: 50 }, '新規ノード');
+    await command.execute();
+    await command.undo();
+    vi.mocked(eventlogRepo.addHistory).mockClear();
+    await command.execute(); // Redo
+
+    const actions = vi.mocked(eventlogRepo.addHistory).mock.calls.map((c) => c[0].action);
+    expect(actions).toEqual(['delete_edge', 'create_node', 'create_edge']);
+    expect(eventlogRepo.addHistory).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'create_node',
+      payload: { node: expect.objectContaining({ id: 'nodeC' }), parentNodeId: 'nodeA' },
+    }));
+  });
 });
 
 describe('DeleteNodeCommand', () => {
@@ -334,6 +377,11 @@ describe('DeleteNodeCommand', () => {
 
     // Verify bypass edge deleted
     expect(edgeRepo.deleteEdge).toHaveBeenCalledWith('edgeAC');
+    // バイパスエッジの削除も履歴に残る（Issue #9）
+    expect(eventlogRepo.addHistory).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'delete_edge',
+      payload: { edgeId: 'edgeAC' }
+    }));
 
     // Verify target node & original edges restored
     expect(nodeRepo.restoreNodes).toHaveBeenCalledWith([expect.objectContaining({ id: 'nodeB' })]);

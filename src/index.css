@@ -562,6 +562,19 @@ body, html {
   font-weight: 500;
 }
 
+.timeline-mode-badge {
+  padding: 0 8px;
+  border: 1px dashed var(--glass-border);
+  border-radius: 999px;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.timeline-mode-badge[hidden] {
+  display: none;
+}
+
 .speed-control {
   width: 100px;
 }
