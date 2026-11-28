@@ -95,6 +95,9 @@ export interface BuildTimelineInput {
 // ユーティリティ
 // ---------------------------------------------------------------------------
 
+/** ID が分からないエッジ実体（parentNodeId からの暗黙エッジ・合成した作成など）の実体キー */
+const ANON_EDGE = '\u0000anon';
+
 const EMPTY_MEDIA: NodeMedia = { hasImage: false, imageRef: '', hasAudio: false, audioRef: '' };
 
 function parseTime(value: unknown): number | null {
@@ -456,7 +459,12 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
   const nodeOrder: string[] = [];
   const approxUntil = new Map<string, number>();
 
-  const edgeAlive = new Map<string, boolean>();
+  // 端点ペアごとの「生きているエッジ実体」。キーはエッジ ID（不明なら ANON_EDGE）、値は追加時刻。
+  // 出力は端点ペア単位だが、同じ端点のエッジが複数本あり得る（バイパス削除で既存の P→C と同じ端点の
+  // エッジが作られる）ため、削除は実際に消えた実体だけに効かせる。ペアは実体が 1 つでもあれば生存。
+  const edgeInst = new Map<string, Map<string, number>>();
+  const isEdgeAlive = (k: string) => (edgeInst.get(k)?.size ?? 0) > 0;
+  const nodeDeletedAt = new Map<string, number>();
   const edgeEnds = new Map<string, { source: string; target: string; id?: string; createdAt?: number }>();
   const edgePts = new Map<string, { t: number; alive: boolean }[]>();
   const edgeOrder: string[] = [];
@@ -469,10 +477,26 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     pts.push({ t, v });
   };
 
-  const setEdge = (source: string, target: string, alive: boolean, t: number, edgeId?: string) => {
+  const edgeInstances = (k: string): Map<string, number> => {
+    let inst = edgeInst.get(k);
+    if (!inst) edgeInst.set(k, (inst = new Map()));
+    return inst;
+  };
+
+  /** 生死が変わったときだけ変化点を積む */
+  const commitEdge = (k: string, wasAlive: boolean, t: number) => {
+    const alive = isEdgeAlive(k);
+    if (alive === wasAlive) return;
+    let pts = edgePts.get(k);
+    if (!pts) edgePts.set(k, (pts = []));
+    pts.push({ t, alive });
+  };
+
+  /** エッジ実体を 1 つ生かす（ID 不明なら ANON_EDGE として 1 つだけ持つ） */
+  const addEdge = (source: string, target: string, t: number, edgeId?: string) => {
     const k = edgeKey(source, target);
     if (!edgeEnds.has(k)) {
-      edgeEnds.set(k, { source, target, id: edgeId, createdAt: alive ? t : undefined });
+      edgeEnds.set(k, { source, target, id: edgeId, createdAt: t });
       edgeOrder.push(k);
       for (const nid of [source, target]) {
         let s = adjacency.get(nid);
@@ -482,24 +506,39 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     } else {
       const info = edgeEnds.get(k)!;
       if (edgeId) info.id = edgeId;
-      if (alive && info.createdAt === undefined) info.createdAt = t;
+      if (info.createdAt === undefined) info.createdAt = t;
     }
-    if ((edgeAlive.get(k) ?? false) === alive) return;
-    edgeAlive.set(k, alive);
-    let pts = edgePts.get(k);
-    if (!pts) edgePts.set(k, (pts = []));
-    pts.push({ t, alive });
+    const wasAlive = isEdgeAlive(k);
+    const inst = edgeInstances(k);
+    const id = edgeId || ANON_EDGE;
+    if (!inst.has(id)) inst.set(id, t);
+    commitEdge(k, wasAlive, t);
+  };
+
+  /**
+   * ID 指定の削除。その ID の実体だけを消す。ID が実体に無い（ID 不明で作られた・振り直された）ときは
+   * ID 不明の実体を消し、それも無ければ従来どおり端点ペアごと消す。
+   */
+  const removeEdgeById = (k: string, edgeId: string, t: number) => {
+    const wasAlive = isEdgeAlive(k);
+    const inst = edgeInstances(k);
+    if (inst.has(edgeId)) inst.delete(edgeId);
+    else if (inst.has(ANON_EDGE)) inst.delete(ANON_EDGE);
+    else inst.clear();
+    commitEdge(k, wasAlive, t);
+  };
+
+  /** 端点ペアの全実体を消す（ノード削除に伴う接続エッジの削除・終端整合） */
+  const killEdge = (k: string, t: number) => {
+    const wasAlive = isEdgeAlive(k);
+    edgeInst.get(k)?.clear();
+    commitEdge(k, wasAlive, t);
   };
 
   const killEdgesOf = (nodeId: string, t: number) => {
     const keys = adjacency.get(nodeId);
     if (!keys) return;
-    for (const k of keys) {
-      if (edgeAlive.get(k)) {
-        const info = edgeEnds.get(k)!;
-        setEdge(info.source, info.target, false, t);
-      }
-    }
+    for (const k of keys) killEdge(k, t);
   };
 
   // approximate フラグは、最初の既知イベントの時刻で解除する
@@ -536,7 +575,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     }
     while (sei < synthEdges.length && synthEdges[sei].t <= upTo) {
       const s = synthEdges[sei++];
-      setEdge(s.source, s.target, true, s.t);
+      addEdge(s.source, s.target, s.t);
       diagnostics.synthetic++;
     }
   };
@@ -551,7 +590,11 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
         const id = ev.node.id;
         if (!nodeBase.has(id)) nodeBase.set(id, dbNodes.get(id) ?? ev.node);
         pushNode(id, t, withApprox(id, t, snapshotToVal(ev.node)));
-        if (ev.parentNodeId) setEdge(ev.parentNodeId, id, true, t);
+        if (ev.parentNodeId) {
+          // 親エッジの ID は payload に無い。DB に同じ端点のエッジが 1 本だけならその ID とみなす
+          const list = dbEdgesByKey.get(edgeKey(ev.parentNodeId, id));
+          addEdge(ev.parentNodeId, id, t, list && list.length === 1 ? list[0].id : undefined);
+        }
         break;
       }
       case 'nodesRestore': {
@@ -564,17 +607,28 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
         }
         const restoredEdges: Edge[] = [];
         for (const e of ev.edges) {
-          setEdge(e.source, e.target, true, t, e.id || undefined);
+          addEdge(e.source, e.target, t, e.id || undefined);
           restoredEdges.push(e);
         }
         if (ev.origin === 'restore') {
-          // バイパス削除の逆操作: s→X と X→t が戻るなら s→t を消す
+          // バイパス削除の逆操作: s→X と X→t が戻るなら、X の削除と同時に作られた s→t の実体だけを消す。
+          // （delete_edge を記録しない旧い Undo の履歴向け。現行の Undo は delete_edge で消し済みなので何もしない。
+          //   X の削除より前からある同じ端点のエッジは残す）
           for (const x of restored) {
+            const deletedAt = nodeDeletedAt.get(x);
+            if (deletedAt === undefined) continue;
             const ins = restoredEdges.filter((e) => e.target === x).map((e) => e.source);
             const outs = restoredEdges.filter((e) => e.source === x).map((e) => e.target);
             for (const s of ins) {
               for (const tg of outs) {
-                if (edgeAlive.get(edgeKey(s, tg))) setEdge(s, tg, false, t);
+                const k = edgeKey(s, tg);
+                const inst = edgeInst.get(k);
+                if (!inst) continue;
+                const wasAlive = isEdgeAlive(k);
+                for (const [id, addedAt] of Array.from(inst)) {
+                  if (addedAt === deletedAt) inst.delete(id);
+                }
+                commitEdge(k, wasAlive, t);
               }
             }
           }
@@ -598,17 +652,17 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
       case 'nodeDelete':
         for (const id of ev.nodeIds) {
           updateNode(id, t, (prev) => ({ ...prev, alive: false }));
+          nodeDeletedAt.set(id, t);
           killEdgesOf(id, t);
         }
         break;
       case 'edgeCreate':
-        setEdge(ev.source, ev.target, true, t, ev.edgeId);
+        addEdge(ev.source, ev.target, t, ev.edgeId);
         break;
       case 'edgeDelete': {
         const k = edgeIdToKey.get(ev.edgeId);
         if (!k) { diagnostics.unresolved++; break; }
-        const [source, target] = k.split('\u0000');
-        setEdge(source, target, false, t);
+        removeEdgeById(k, ev.edgeId, t);
         break;
       }
     }
@@ -656,7 +710,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
 
   for (const [k, list] of dbEdgesByKey) {
     const wantAlive = list.some((e) => !e.deleted);
-    if ((edgeAlive.get(k) ?? false) === wantAlive) {
+    if (isEdgeAlive(k) === wantAlive) {
       if (wantAlive) {
         const info = edgeEnds.get(k);
         const live = list.find((e) => !e.deleted)!;
@@ -671,14 +725,14 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     }
     const tFix = Math.max(updated, lastT(edgePts.get(k)));
     const live = list.find((e) => !e.deleted);
-    setEdge(list[0].source, list[0].target, wantAlive, tFix, live?.id);
+    if (wantAlive) addEdge(list[0].source, list[0].target, tFix, live?.id);
+    else killEdge(k, tFix);
     diagnostics.synthetic++;
   }
   for (const k of edgeOrder) {
     if (dbEdgesByKey.has(k)) continue;
-    if (edgeAlive.get(k)) {
-      const info = edgeEnds.get(k)!;
-      setEdge(info.source, info.target, false, lastT(edgePts.get(k)) + 1);
+    if (isEdgeAlive(k)) {
+      killEdge(k, lastT(edgePts.get(k)) + 1);
       diagnostics.synthetic++;
     }
   }

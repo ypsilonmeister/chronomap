@@ -43,8 +43,12 @@ const ids = (s: ReplaySnapshot) => s.nodes.map((n) => n.id).sort();
 const nodeAt = (s: ReplaySnapshot, id: string) => s.nodes.find((n) => n.id === id);
 const pairs = (s: ReplaySnapshot) => s.edges.map((e) => `${e.source}->${e.target}`).sort();
 
-/** 不変条件: stateAt(+∞) が現行 DB の生存状態と一致する */
-function expectEndMatchesDb(index: TimelineIndex, nodes: MindMapNode[], edges: Edge[]) {
+/**
+ * 不変条件: stateAt(+∞) が現行 DB の生存状態と一致する。
+ * ノードの id・text・position・color・media.hasImage と、画像の imageStatus・imageRef
+ * （永続キー img-… は Blob があれば available でキーそのまま、無ければ lost(missing) で空。img- 以外の URL は available）、生存エッジの端点ペアを比較する。
+ */
+function expectEndMatchesDb(index: TimelineIndex, nodes: MindMapNode[], edges: Edge[], images: string[] = []) {
   const end = stateAt(index, Infinity);
   const liveNodes = nodes.filter((n) => !n.deleted);
   expect(ids(end)).toEqual(liveNodes.map((n) => n.id).sort());
@@ -54,6 +58,16 @@ function expectEndMatchesDb(index: TimelineIndex, nodes: MindMapNode[], edges: E
     expect(r.position).toEqual(n.position);
     expect(r.color || undefined).toBe(n.color || undefined);
     expect(r.media.hasImage).toBe(n.media.hasImage);
+    if (!n.media.hasImage) {
+      expect(r.imageStatus).toBe('none');
+    } else if (n.media.imageRef && (!n.media.imageRef.startsWith('img-') || images.includes(n.media.imageRef))) {
+      expect(r.imageStatus).toBe('available');
+      expect(r.media.imageRef).toBe(n.media.imageRef);
+    } else {
+      expect(r.imageStatus).toBe('lost');
+      expect(r.imageLostReason).toBe('missing');
+      expect(r.media.imageRef).toBe('');
+    }
     expect(r.approximate).toBeFalsy();
   }
   const livePairs = Array.from(new Set(edges.filter((e) => !e.deleted).map((e) => `${e.source}->${e.target}`))).sort();
@@ -220,6 +234,54 @@ describe('replay: バイパス削除と Undo', () => {
   });
 });
 
+describe('replay: バイパス削除の Undo と、同じ端点の既存エッジ（レビュー指摘 #2）', () => {
+  // P→X→C に加えて、削除前から P→C（ePC0）がある。X をバイパス削除すると DB には
+  // 同じ端点の P→C（ePC1）がもう 1 本作られる。Undo で消えるのは ePC1 だけで、ePC0 は生き続ける。
+  const p = node('P', { created: 0 });
+  const x = node('X', { created: 1 });
+  const c = node('C', { created: 2 });
+  const ePX = edge('ePX', 'P', 'X', 1, { updated: 30 });
+  const eXC = edge('eXC', 'X', 'C', 2, { updated: 30 });
+  const ePC0 = edge('ePC0', 'P', 'C', 3);
+  const ePC1 = edge('ePC1', 'P', 'C', 20, { deleted: true, updated: 30 });
+  const ePC2 = edge('ePC2', 'P', 'C', 40);
+  const nodes = [p, { ...x, updatedAt: iso(30) }, c];
+  const edges = [ePX, eXC, ePC0, ePC1, ePC2];
+  const head = [
+    h(0, 'create_node', { node: p, parentNodeId: null }),
+    h(1, 'create_node', { node: x, parentNodeId: 'P' }),
+    h(2, 'create_node', { node: c, parentNodeId: 'X' }),
+    h(3, 'create_edge', { edge: ePC0 }),
+    h(20, 'delete_node', { nodeId: 'X', cascadeIds: ['X'] }),
+    h(20, 'create_edge', { edge: ePC1 }),
+  ];
+  const tail = [
+    h(30, 'restore_nodes', { nodes: [x], edges: [ePX, eXC] }),
+    h(40, 'create_edge', { edge: ePC2 }),
+  ];
+
+  const check = (index: TimelineIndex) => {
+    expect(pairs(stateAt(index, at(10)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(25)))).toEqual(['P->C']);
+    // Undo 直後〜後続の作成まで、元からある P→C は消えない
+    expect(pairs(stateAt(index, at(30)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(35)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(45)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(index.diagnostics.unresolved).toBe(0);
+    // reconcile の補正なしで右端が一致する
+    expect(index.diagnostics.synthetic).toBe(0);
+    expectEndMatchesDb(index, nodes, edges);
+  };
+
+  it('現行の記録（Undo でバイパスエッジの delete_edge を記録する）', () => {
+    check(build(nodes, edges, [...head, h(30, 'delete_edge', { edgeId: 'ePC1' }), ...tail]));
+  });
+
+  it('旧い記録（delete_edge が無く restore_nodes の逆操作で消す）', () => {
+    check(build(nodes, edges, [...head, ...tail]));
+  });
+});
+
 describe('replay: カスケード削除と Undo', () => {
   it('子孫がまとめて消え、まとめて戻る', () => {
     const r = node('R', { created: 0 });
@@ -306,7 +368,7 @@ describe('replay: 画像', () => {
     const after = nodeAt(stateAt(index, at(66)), 'B')!;
     expect(after.imageStatus).toBe('available');
     expect(after.media.imageRef).toBe('img-B');
-    expectEndMatchesDb(index, [db], []);
+    expectEndMatchesDb(index, [db], [], ['img-B']);
   });
 
   it('(b) 2 回添付（差し替え）: 1 回目と 2 回目の間は lost、2 回目以降は available', () => {
@@ -323,6 +385,7 @@ describe('replay: 画像', () => {
     expect(mid.imageLostReason).toBe('replaced');
     expect(mid.media.imageRef).toBe('');
     expect(nodeAt(stateAt(index, at(25)), 'B')!.imageStatus).toBe('available');
+    expectEndMatchesDb(index, [db], [], ['img-B']);
   });
 
   it('(c) hasImage だが Blob キーが無ければ lost(missing)', () => {
@@ -337,6 +400,7 @@ describe('replay: 画像', () => {
     expect(s.imageStatus).toBe('lost');
     expect(s.imageLostReason).toBe('missing');
     expect(s.media.imageRef).toBe('');
+    expectEndMatchesDb(index, [db], [], []);
   });
 
   it('(d) 追跡外ノードの画像は createdAt ≤ T < updatedAt で unknown', () => {
@@ -348,7 +412,7 @@ describe('replay: 画像', () => {
     expect(s.imageStatus).toBe('unknown');
     expect(s.media.imageRef).toBe('');
     expect(nodeAt(stateAt(index, at(20)), 'U')!.imageStatus).toBe('available');
-    expectEndMatchesDb(index, [other, db], []);
+    expectEndMatchesDb(index, [other, db], [], ['img-U']);
   });
 });
 
@@ -442,7 +506,7 @@ describe('replay: 旧形式の payload', () => {
 });
 
 describe('replay: インポート後の履歴', () => {
-  it('エッジ ID が振り直された create_edge / restore_nodes は端点で効き、解決できない delete_edge は捨てて右端は reconcile で一致', () => {
+  it('エッジ ID が振り直された create_edge は端点で効き、解決できない delete_edge は捨てて右端は reconcile で一致', () => {
     const p = node('P', { created: 0 });
     const c = node('C', { created: 1 });
     const x = node('X', { created: 2 });
@@ -462,6 +526,39 @@ describe('replay: インポート後の履歴', () => {
     const index = build(nodes, edges, history);
     expect(pairs(stateAt(index, at(10)))).toEqual(['P->C', 'P->X']);
     expect(index.diagnostics.unresolved).toBe(1);
+    expectEndMatchesDb(index, nodes, edges);
+  });
+});
+
+describe('replay: インポート後の履歴（restore_nodes）', () => {
+  it('エッジ ID が振り直された restore_nodes の結線が、復元時刻に端点ペアで戻る（reconcile に頼らない）', () => {
+    const r = node('R', { created: 0 });
+    const a = node('A', { created: 1 });
+    const b = node('B', { created: 2 });
+    // DB 側の ID（インポートで振り直し済み）
+    const dbRA = edge('db-ra', 'R', 'A', 1, { updated: 30 });
+    const dbAB = edge('db-ab', 'A', 'B', 2, { updated: 30 });
+    const nodes = [r, a, b].map((n) => ({ ...n, updatedAt: iso(30) }));
+    const edges = [dbRA, dbAB];
+    const history = [
+      h(0, 'create_node', { node: r, parentNodeId: null }),
+      h(1, 'create_node', { node: a, parentNodeId: null }),
+      h(1, 'create_edge', { edge: { ...dbRA, id: 'hist-ra' } }),
+      h(2, 'create_node', { node: b, parentNodeId: null }),
+      h(2, 'create_edge', { edge: { ...dbAB, id: 'hist-ab' } }),
+      h(20, 'delete_node', { nodeId: 'A', cascadeIds: ['A', 'B'] }),
+      // 復元 payload のエッジ ID も DB と一致しない
+      h(30, 'restore_nodes', { nodes: [a, b], edges: [{ ...dbRA, id: 'hist-ra' }, { ...dbAB, id: 'hist-ab' }] }),
+    ];
+    const index = build(nodes, edges, history);
+    expect(pairs(stateAt(index, at(10)))).toEqual(['A->B', 'R->A']);
+    expect(ids(stateAt(index, at(25)))).toEqual(['R']);
+    expect(pairs(stateAt(index, at(25)))).toEqual([]);
+    // 復元時刻ちょうどに結線が戻る
+    expect(ids(stateAt(index, at(30)))).toEqual(['A', 'B', 'R']);
+    expect(pairs(stateAt(index, at(30)))).toEqual(['A->B', 'R->A']);
+    expect(index.diagnostics.unresolved).toBe(0);
+    expect(index.diagnostics.synthetic).toBe(0);
     expectEndMatchesDb(index, nodes, edges);
   });
 });
@@ -586,6 +683,6 @@ describe('replay: デモデータ相当', () => {
     expect(index.diagnostics.synthetic).toBe(0);
     expect(nodeAt(stateAt(index, at(62)), 'B')!.imageStatus).toBe('none');
     expect(nodeAt(stateAt(index, at(65)), 'B')!.imageStatus).toBe('available');
-    expectEndMatchesDb(index, nodes, edges);
+    expectEndMatchesDb(index, nodes, edges, ['img-B']);
   });
 });
