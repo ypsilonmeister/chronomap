@@ -1,6 +1,7 @@
 import { MindMapCanvas } from '../canvas';
 import { RadialMenuManager } from '../radial-menu';
 import * as imageRepo from '../data/image-repo';
+import type { ReplayNode } from '../domain/replay';
 
 export class ImageViewerController {
   constructor(
@@ -30,6 +31,12 @@ export class ImageViewerController {
 
       if (hitNode && hitNode.media.hasImage && hitNode.media.imageRef) {
         if (this.canvasManager.isPositionOnPlusButton(hitNode.id, worldPos)) {
+          return;
+        }
+
+        // 再生中は当時の版と一致する（available）ときだけ拡大する。現行 Blob を黙って出さない
+        const status = (hitNode as Partial<ReplayNode>).imageStatus;
+        if (this.canvasManager.isInPlaybackMode() && status !== undefined && status !== 'available') {
           return;
         }
 

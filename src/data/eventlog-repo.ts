@@ -3,9 +3,9 @@ import { HistoryEntry } from '../types';
 
 /**
  * 操作履歴（HistoryEntry）を追加します。
- * 履歴はエクスポート/インポートとクラウド同期のマージ（entryId 単位）で利用される。
- * タイムライン再生はこの履歴ではなくノードの createdAt/updatedAt から再構成するため、
- * action 名には依存しない（page-repo.ts の mapHistoryPayload のみが action を参照する）。
+ * 履歴はエクスポート/インポート、クラウド同期のマージ（entryId 単位）、および
+ * タイムライン時点再現（src/domain/replay.ts の normalizeHistory / buildTimelineIndex）で利用される。
+ * action 名と payload 形状を参照するのは page-repo.ts の mapHistoryPayload と domain/replay.ts。
  * entryId は自動生成されます。
  */
 export async function addHistory(entry: Omit<HistoryEntry, 'id' | 'entryId'>): Promise<void> {

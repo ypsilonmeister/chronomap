@@ -31,6 +31,14 @@ export async function getEdgesByPage(pageId: string): Promise<Edge[]> {
 }
 
 /**
+ * 指定したページの全エッジを、論理削除済みも含めて取得します（タイムライン再現用）。
+ */
+export async function getAllEdgesByPage(pageId: string): Promise<Edge[]> {
+  const db = await getDB();
+  return db.transaction('edges', 'readonly').objectStore('edges').index('pageId').getAll(pageId);
+}
+
+/**
  * 指定したIDのエッジを論理削除し、紐づくページの更新日時も更新します。
  */
 export async function deleteEdge(id: string): Promise<void> {

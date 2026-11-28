@@ -16,6 +16,8 @@ export interface AppState {
   selectedNodeId: string | null;
   playbackTime: string | null;
   syncStatus: { status: 'idle' | 'syncing' | 'authenticated' | 'error' | 'offline'; msg?: string };
+  // ページデータの版。reloadPageData のたびに +1 する（タイムライン再生範囲・再構成の再計算契機）
+  dataVersion: number;
 }
 
 // getState()/購読者へ公開する読み取り専用ビュー。
@@ -31,6 +33,7 @@ export type ReadonlyAppState = {
   readonly selectedNodeId: string | null;
   readonly playbackTime: string | null;
   readonly syncStatus: { readonly status: AppState['syncStatus']['status']; readonly msg?: string };
+  readonly dataVersion: number;
 };
 
 export class AppStore {
@@ -42,7 +45,8 @@ export class AppStore {
     currentPageId: null,
     selectedNodeId: null,
     playbackTime: null,
-    syncStatus: { status: 'idle' }
+    syncStatus: { status: 'idle' },
+    dataVersion: 0
   };
 
   private listeners = new Set<Listener<ReadonlyAppState>>();
@@ -130,6 +134,7 @@ export class AppStore {
 
     this.state.nodes = nodes;
     this.state.edges = edges;
+    this.state.dataVersion++;
     
     // データが再読み込みされたらページサマリーも更新する (ノード数が変わるため)
     this.state.pageSummaries = await pageRepo.getPageSummaries();
@@ -157,6 +162,7 @@ export class AppStore {
       this.state.nodes = [];
       this.state.edges = [];
       this.state.selectedNodeId = null;
+      this.state.dataVersion++;
       this.notify();
     }
   }

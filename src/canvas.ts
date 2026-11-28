@@ -1,6 +1,22 @@
 import { MindMapNode, Edge, Position } from './types';
 import { store } from './app/store';
 import { getChildNodeSide } from './domain/node-placement';
+import { TimelineIndex, ReplayNode, ReplaySnapshot, stateAt } from './domain/replay';
+
+// 再生中の写真の扱い（Issue #9）。lost/unknown は現行画像を出さずにプレースホルダーを描く
+function replayImageStatus(node: MindMapNode): ReplayNode['imageStatus'] | undefined {
+  return (node as Partial<ReplayNode>).imageStatus;
+}
+function isImagePlaceholder(node: MindMapNode): boolean {
+  const s = replayImageStatus(node);
+  return node.media.hasImage && (s === 'lost' || s === 'unknown');
+}
+function imagePlaceholderLines(node: MindMapNode): string[] {
+  const r = node as Partial<ReplayNode>;
+  if (r.imageStatus === 'unknown') return ['当時の写真は不明', '（履歴なし）'];
+  if (r.imageLostReason === 'replaced') return ['当時の写真は', '保存されていません', '（後で差し替え）'];
+  return ['写真データが', '残っていません'];
+}
 
 export class MindMapCanvas {
   private canvas: HTMLCanvasElement;
@@ -38,6 +54,11 @@ export class MindMapCanvas {
   private isDirty = true;
   private imageCache = new Map<string, HTMLImageElement>();
   private currentPlaybackTime: string | null = null;
+  // タイムライン再現（Issue #9）。index が無い間・別ページの index は使わず、従来の作成時刻フィルターで表示する
+  private replay: { pageId: string; index: TimelineIndex; urlMap: ReadonlyMap<string, string> } | null = null;
+  private replaySnapshot: ReplaySnapshot | null = null;
+  private replayNodes: MindMapNode[] = [];
+  private replayNodeCache = new WeakMap<ReplayNode, MindMapNode>();
 
   // アニメーション層
   // 各ノードの「描画中の状態」。position は node.position へ ease 補間し、appear は出現進捗(0→1)。
@@ -53,7 +74,7 @@ export class MindMapCanvas {
   private readonly DISAPPEAR_DUR = 0.2;  // 消滅アニメの長さ（秒）
   private longTapTimer: number | null = null;
   private isSwipeSelecting = false;
-  private sizeCache = new Map<string, { width: number; height: number; text: string; hasImage: boolean; imageRef: string; imageComplete: boolean; isRoot: boolean }>();
+  private sizeCache = new Map<string, { width: number; height: number; text: string; hasImage: boolean; imageRef: string; imageComplete: boolean; isRoot: boolean; placeholder: boolean }>();
   private edgeTargets = new Set<string>();
   private hoveredEdgeId: string | null = null;
   private isHoveringEdgeBtn = false;
@@ -66,6 +87,7 @@ export class MindMapCanvas {
   private readonly PLUS_BTN_RADIUS = 15;
   private readonly PLUS_BTN_OFFSET_X = 20; // ノード右端からのオフセット
   private readonly INSERT_BTN_RADIUS = 12;
+  private readonly IMAGE_PLACEHOLDER_HEIGHT = 60;
 
   // コールバック
   public onNodeSelected: ((nodeId: string | null) => void) | null = null;
@@ -100,7 +122,6 @@ export class MindMapCanvas {
       }
       this.nodes = state.nodes as MindMapNode[];
       this.edges = state.edges as Edge[];
-      this.edgeTargets = new Set(this.edges.map(e => e.target));
       this.currentPlaybackTime = state.playbackTime;
       this.selectedNodeId = state.selectedNodeId;
       this.hoveredEdgeId = null;
@@ -182,8 +203,11 @@ export class MindMapCanvas {
   }
 
   public isPositionOnNodeImage(nodeId: string, worldPos: Position): boolean {
-    const node = this.nodes.find((n) => n.id === nodeId);
+    // 再生中は再生スナップショット（表示中のノード）を見る
+    const node = this.filteredNodes.find((n) => n.id === nodeId);
     if (!node || !node.media.hasImage || !node.media.imageRef) return false;
+    const status = replayImageStatus(node);
+    if (status !== undefined && status !== 'available') return false;
 
     const size = this.calculateNodeSize(node);
     const rx = node.position.x - size.width / 2;
@@ -353,8 +377,39 @@ export class MindMapCanvas {
     this.isDirty = true;
   }
 
+  // タイムライン再現用のインデックスと画像 URL 対応表（永続キー img-… → Blob URL）を設定する
+  public setReplay(pageId: string | null, index: TimelineIndex | null, urlMap: ReadonlyMap<string, string> = new Map()) {
+    this.replay = pageId && index ? { pageId, index, urlMap } : null;
+    this.replaySnapshot = null;
+    this.replayNodes = [];
+    this.replayNodeCache = new WeakMap();
+    this.applyTimeFilter();
+    this.requestRender();
+  }
+
+  // 再構成結果の imageRef（永続キー）を表示用の Blob URL に差し替える。同じ ReplayNode には同じオブジェクトを返す
+  private toDisplayNode(n: ReplayNode, urlMap: ReadonlyMap<string, string>): MindMapNode {
+    const cached = this.replayNodeCache.get(n);
+    if (cached) return cached;
+    let out: MindMapNode = n;
+    if (n.imageStatus === 'available' && n.media.imageRef.startsWith('img-')) {
+      const url = urlMap.get(n.media.imageRef);
+      out = url
+        ? { ...n, media: { ...n.media, imageRef: url } } as ReplayNode
+        : { ...n, media: { ...n.media, imageRef: '' }, imageStatus: 'lost', imageLostReason: 'missing' } as ReplayNode;
+    }
+    this.replayNodeCache.set(n, out);
+    return out;
+  }
+
   // タイムラインフィルタ適用
   private applyTimeFilter() {
+    this.applyTimeFilterInner();
+    // ルート判定（描画色・サイズ）は表示中のエッジで行う
+    this.edgeTargets = new Set(this.filteredEdges.map(e => e.target));
+  }
+
+  private applyTimeFilterInner() {
     if (!this.currentPlaybackTime) {
       this.filteredNodes = [...this.nodes];
       this.filteredEdges = [...this.edges];
@@ -362,6 +417,22 @@ export class MindMapCanvas {
     }
 
     const T = new Date(this.currentPlaybackTime).getTime();
+    const currentPageId = store.getState().currentPageId;
+
+    // 履歴リプレイ: 時刻 T の再構成結果を表示する（区間メモ化により同じ区間なら同じ参照）
+    if (this.replay && this.replay.pageId === currentPageId) {
+      const snapshot = stateAt(this.replay.index, T);
+      if (snapshot !== this.replaySnapshot) {
+        const urlMap = this.replay.urlMap;
+        this.replaySnapshot = snapshot;
+        this.replayNodes = snapshot.nodes.map((n) => this.toDisplayNode(n, urlMap));
+      }
+      this.filteredNodes = this.replayNodes;
+      this.filteredEdges = snapshot.edges as Edge[];
+      return;
+    }
+
+    // フォールバック（インデックス構築前）: 従来どおり作成時刻で絞り込む
 
     // T時点以前に作成されたノードのみを抽出
     this.filteredNodes = this.nodes.filter(
@@ -442,7 +513,7 @@ export class MindMapCanvas {
         this.nodeAnim.get(node.id)!.node = node; // 最新のノード参照に更新
         continue;
       }
-      const parentEdge = this.edges.find((e) => e.target === node.id);
+      const parentEdge = this.filteredEdges.find((e) => e.target === node.id);
       const parentAnim = parentEdge ? this.nodeAnim.get(parentEdge.source) : undefined;
       const start = parentAnim ? { x: parentAnim.x, y: parentAnim.y } : { x: node.position.x, y: node.position.y };
       this.nodeAnim.set(node.id, { node, x: start.x, y: start.y, appear: 0 });
@@ -522,8 +593,9 @@ export class MindMapCanvas {
     cp1x: number; cp1y: number; cp2x: number; cp2y: number;
     midX: number; midY: number;
   } | null {
-    const sourceNode = this.nodes.find((n) => n.id === edge.source && !n.deleted);
-    const targetNode = this.nodes.find((n) => n.id === edge.target && !n.deleted);
+    // 表示中のノード（再生中は再構成結果）の位置で結ぶ
+    const sourceNode = this.filteredNodes.find((n) => n.id === edge.source && !n.deleted);
+    const targetNode = this.filteredNodes.find((n) => n.id === edge.target && !n.deleted);
     if (!sourceNode || !targetNode) return null;
 
     const sourceSize = this.calculateNodeSize(sourceNode);
@@ -870,11 +942,43 @@ export class MindMapCanvas {
         this.ctx.strokeStyle = borderStyle;
         this.ctx.lineWidth = 1;
       }
+      // 追跡外ノードで値が不確かな区間は破線の枠で示す
+      if ((node as Partial<ReplayNode>).approximate) {
+        this.ctx.setLineDash([5, 4]);
+        if (!isSelected) {
+          this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          this.ctx.lineWidth = 1.5;
+        }
+      }
       this.ctx.stroke();
+      this.ctx.setLineDash([]);
 
       // 4. 画像添付の描画
       let currentY = ry + this.NODE_PADDING_Y;
-      if (node.media.hasImage && node.media.imageRef) {
+      if (isImagePlaceholder(node)) {
+        // 当時の写真を復元できない（差し替え済み・削除済み・履歴なし）: 現行画像は出さない
+        const imgWidth = size.width - this.NODE_PADDING_X * 2;
+        const imgHeight = this.IMAGE_PLACEHOLDER_HEIGHT;
+        this.ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+        this.ctx.beginPath();
+        this.ctx.roundRect?.(rx + this.NODE_PADDING_X, currentY, imgWidth, imgHeight, 6);
+        this.ctx.fill();
+        this.ctx.setLineDash([4, 3]);
+        this.ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+        this.ctx.lineWidth = 1;
+        this.ctx.stroke();
+        this.ctx.setLineDash([]);
+
+        const lines = imagePlaceholderLines(node);
+        this.ctx.fillStyle = '#94a3b8';
+        this.ctx.font = '500 10px "Inter", "Noto Sans JP", sans-serif';
+        this.ctx.textAlign = 'center';
+        this.ctx.textBaseline = 'middle';
+        const lh = 13;
+        const top = currentY + imgHeight / 2 - ((lines.length - 1) * lh) / 2;
+        lines.forEach((line, i) => this.ctx.fillText(line, cx, top + i * lh));
+        currentY += imgHeight + 8;
+      } else if (node.media.hasImage && node.media.imageRef) {
         const img = this.getOrLoadImage(node.media.imageRef);
         if (img && img.complete) {
           const imgWidth = size.width - this.NODE_PADDING_X * 2;
@@ -1018,9 +1122,11 @@ export class MindMapCanvas {
     const img = node.media.hasImage && node.media.imageRef ? this.imageCache.get(node.media.imageRef) : null;
     const imgComplete = !!(img && img.complete);
 
+    const placeholder = isImagePlaceholder(node);
     const cached = this.sizeCache.get(node.id);
     if (
       cached &&
+      cached.placeholder === placeholder &&
       cached.text === node.text &&
       cached.hasImage === node.media.hasImage &&
       cached.imageRef === node.media.imageRef &&
@@ -1049,7 +1155,9 @@ export class MindMapCanvas {
     nodeWidth = Math.min(nodeWidth, this.NODE_MAX_WIDTH + this.NODE_PADDING_X * 2);
 
     // 画像アタッチ時のサイズ加算
-    if (node.media.hasImage && node.media.imageRef) {
+    if (placeholder) {
+      height += this.IMAGE_PLACEHOLDER_HEIGHT + 8; // 当時の写真が無い旨のプレースホルダー
+    } else if (node.media.hasImage && node.media.imageRef) {
       if (img && img.complete) {
         const imgWidth = nodeWidth - this.NODE_PADDING_X * 2;
         const imgHeight = (img.height / img.width) * imgWidth;
@@ -1073,7 +1181,8 @@ export class MindMapCanvas {
       hasImage: node.media.hasImage,
       imageRef: node.media.imageRef,
       imageComplete: imgComplete,
-      isRoot
+      isRoot,
+      placeholder
     });
 
     return size;
