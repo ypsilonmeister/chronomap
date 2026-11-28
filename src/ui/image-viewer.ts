@@ -1,7 +1,7 @@
 import { MindMapCanvas } from '../canvas';
 import { RadialMenuManager } from '../radial-menu';
 import * as imageRepo from '../data/image-repo';
-import type { ReplayNode } from '../domain/replay';
+import { resolveViewerSource } from './image-viewer-source';
 
 export class ImageViewerController {
   constructor(
@@ -34,19 +34,17 @@ export class ImageViewerController {
           return;
         }
 
-        // 再生中は当時の版と一致する（available）ときだけ拡大する。現行 Blob を黙って出さない
-        const status = (hitNode as Partial<ReplayNode>).imageStatus;
-        if (this.canvasManager.isInPlaybackMode() && status !== undefined && status !== 'available') {
-          return;
-        }
+        const source = resolveViewerSource(hitNode, this.canvasManager.isInPlaybackMode());
+        if (source.kind === 'none') return;
 
         if (this.canvasManager.isPositionOnNodeImage(hitNode.id, worldPos)) {
-          let displaySrc = hitNode.media.imageRef;
-          
-          const dbImageKey = `img-${hitNode.id}`;
-          const dbBlob = await imageRepo.getImage(dbImageKey);
-          if (dbBlob) {
-            displaySrc = URL.createObjectURL(dbBlob);
+          let displaySrc = source.src;
+
+          if (source.kind === 'current') {
+            const dbBlob = await imageRepo.getImage(`img-${hitNode.id}`);
+            if (dbBlob) {
+              displaySrc = URL.createObjectURL(dbBlob);
+            }
           }
 
           this.modalImage.src = displaySrc;
