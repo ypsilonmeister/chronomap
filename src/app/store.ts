@@ -2,6 +2,7 @@ import { Page, MindMapNode, Edge } from '../types';
 import * as pageRepo from '../data/page-repo';
 import * as nodeRepo from '../data/node-repo';
 import * as edgeRepo from '../data/edge-repo';
+import * as eventlogRepo from '../data/eventlog-repo';
 import { MediaManager } from '../media';
 import { createWelcomeDemoPage } from '../data/demo-data';
 
@@ -178,7 +179,7 @@ export class AppStore {
   // 新規ページ作成
   public async createPage(title: string): Promise<string> {
     const newPage = await pageRepo.createPage(title);
-    await nodeRepo.createNode({
+    const root = await nodeRepo.createNode({
       pageId: newPage.pageId,
       text: '中心テーマ',
       media: {
@@ -188,6 +189,13 @@ export class AppStore {
         audioRef: ''
       },
       position: { x: 0, y: 0 }
+    });
+    // タイムライン再現のため、ルートノードの作成も履歴に残す（Issue #9）
+    await eventlogRepo.addHistory({
+      pageId: newPage.pageId,
+      timestamp: root.createdAt,
+      action: 'create_node',
+      payload: { node: root, parentNodeId: null }
     });
     await this.reloadPages(newPage.pageId);
     return newPage.pageId;
