@@ -1,5 +1,6 @@
 import { store, ReadonlyAppState } from './app/store';
 import { createIcons, Play, Pause } from 'lucide';
+import { playbackTimeFor } from './timeline/timeline-end';
 
 export type TimelineRange = { min: number; max: number };
 export type TimelineMode = 'replay' | 'legacy';
@@ -216,10 +217,7 @@ export class PlaybackManager {
 
   // 時間変更通知 (Storeへの書込み)
   private notifyTimeChange() {
-    const isAtEnd = Math.abs(this.currentTime - this.maxTime) < 1000;
-    const isoString = isAtEnd ? null : new Date(this.currentTime).toISOString();
-    
-    store.setPlaybackTime(isoString);
+    store.setPlaybackTime(playbackTimeFor(this.currentTime, this.maxTime));
   }
 
   // 時刻表示テキストの更新
