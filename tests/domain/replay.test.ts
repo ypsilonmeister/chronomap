@@ -282,6 +282,65 @@ describe('replay: バイパス削除の Undo と、同じ端点の既存エッ�
   });
 });
 
+describe('replay: バイパス削除の Undo と既存エッジが同一ミリ秒（再レビュー指摘 #1）', () => {
+  // 既存の P→C（ePC0）の作成・X の削除・バイパス P→C（ePC1）の作成がすべて同じ timestamp。
+  // 入力順は維持する。Undo で消えるのは X の削除より後に作られた ePC1 だけで、ePC0 は残る。
+  const p = node('P', { created: 0 });
+  const x = node('X', { created: 1 });
+  const c = node('C', { created: 2 });
+  const ePX = edge('ePX', 'P', 'X', 1, { updated: 30 });
+  const eXC = edge('eXC', 'X', 'C', 2, { updated: 30 });
+  const ePC0 = edge('ePC0', 'P', 'C', 20);
+  const ePC1 = edge('ePC1', 'P', 'C', 20, { deleted: true, updated: 30 });
+  // Undo 後に同じ端点のエッジを作る。右端の補正（reconcile）が Undo 時刻の欠落を隠さないようにするため
+  const ePC2 = edge('ePC2', 'P', 'C', 40);
+  const nodes = [p, { ...x, updatedAt: iso(30) }, c];
+  const edges = [ePX, eXC, ePC0, ePC1, ePC2];
+  const head = [
+    h(0, 'create_node', { node: p, parentNodeId: null }),
+    h(1, 'create_node', { node: x, parentNodeId: 'P' }),
+    h(2, 'create_node', { node: c, parentNodeId: 'X' }),
+    h(20, 'create_edge', { edge: ePC0 }),
+    h(20, 'delete_node', { nodeId: 'X', cascadeIds: ['X'] }),
+    h(20, 'create_edge', { edge: ePC1 }),
+  ];
+  const restore = h(30, 'restore_nodes', { nodes: [x], edges: [ePX, eXC] });
+  const tail = [restore, h(40, 'create_edge', { edge: ePC2 })];
+
+  const check = (index: TimelineIndex) => {
+    expect(pairs(stateAt(index, at(10)))).toEqual(['P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(20)))).toEqual(['P->C']);
+    expect(pairs(stateAt(index, at(25)))).toEqual(['P->C']);
+    // Undo 時刻ちょうどと、その後
+    expect(pairs(stateAt(index, at(30)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(35)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(pairs(stateAt(index, at(45)))).toEqual(['P->C', 'P->X', 'X->C']);
+    expect(index.diagnostics.unresolved).toBe(0);
+    expect(index.diagnostics.synthetic).toBe(0);
+    expectEndMatchesDb(index, nodes, edges);
+  };
+
+  it('現行の記録（Undo でバイパスエッジの delete_edge を記録する）', () => {
+    check(build(nodes, edges, [...head, h(30, 'delete_edge', { edgeId: 'ePC1' }), ...tail]));
+  });
+
+  it('旧い記録（delete_edge が無く restore_nodes の逆操作で消す）', () => {
+    check(build(nodes, edges, [...head, ...tail]));
+  });
+
+  it('Undo まで同一ミリ秒でも、イベント順で既存エッジを残す（現行・旧形式）', () => {
+    // 既存 P→C の作成から Undo までを t=20 に揃え、後続の作成だけ t=40 に置く
+    const sameMs = (e: HistoryEntry) => ({ ...e, timestamp: iso(20) });
+    for (const undo of [[h(30, 'delete_edge', { edgeId: 'ePC1' }), restore], [restore]]) {
+      const hist = [...head.slice(0, 3), ...[...head.slice(3), ...undo].map(sameMs), h(40, 'create_edge', { edge: ePC2 })];
+      const index = build(nodes, edges, hist);
+      expect(pairs(stateAt(index, at(20)))).toEqual(['P->C', 'P->X', 'X->C']);
+      expect(pairs(stateAt(index, at(35)))).toEqual(['P->C', 'P->X', 'X->C']);
+      expect(index.diagnostics.synthetic).toBe(0);
+    }
+  });
+});
+
 describe('replay: カスケード削除と Undo', () => {
   it('子孫がまとめて消え、まとめて戻る', () => {
     const r = node('R', { created: 0 });

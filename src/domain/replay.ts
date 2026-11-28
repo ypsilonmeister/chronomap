@@ -459,12 +459,17 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
   const nodeOrder: string[] = [];
   const approxUntil = new Map<string, number>();
 
-  // 端点ペアごとの「生きているエッジ実体」。キーはエッジ ID（不明なら ANON_EDGE）、値は追加時刻。
+  // 端点ペアごとの「生きているエッジ実体」。キーはエッジ ID（不明なら ANON_EDGE）、値は追加時刻と処理順。
   // 出力は端点ペア単位だが、同じ端点のエッジが複数本あり得る（バイパス削除で既存の P→C と同じ端点の
   // エッジが作られる）ため、削除は実際に消えた実体だけに効かせる。ペアは実体が 1 つでもあれば生存。
-  const edgeInst = new Map<string, Map<string, number>>();
+  // 処理順（ord）は同じミリ秒のイベントの前後関係を区別するために使う。
+  type EdgeInstance = { t: number; ord: number };
+  const edgeInst = new Map<string, Map<string, EdgeInstance>>();
   const isEdgeAlive = (k: string) => (edgeInst.get(k)?.size ?? 0) > 0;
-  const nodeDeletedAt = new Map<string, number>();
+  let curOrd = 0;
+  const nodeDeletedAt = new Map<string, { t: number; ord: number }>();
+  // 端点ペアごとに、ID 指定の delete_edge で消した実体（追加時刻・処理順）の記録
+  const explicitlyRemoved = new Map<string, EdgeInstance[]>();
   const edgeEnds = new Map<string, { source: string; target: string; id?: string; createdAt?: number }>();
   const edgePts = new Map<string, { t: number; alive: boolean }[]>();
   const edgeOrder: string[] = [];
@@ -477,7 +482,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     pts.push({ t, v });
   };
 
-  const edgeInstances = (k: string): Map<string, number> => {
+  const edgeInstances = (k: string): Map<string, EdgeInstance> => {
     let inst = edgeInst.get(k);
     if (!inst) edgeInst.set(k, (inst = new Map()));
     return inst;
@@ -511,7 +516,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     const wasAlive = isEdgeAlive(k);
     const inst = edgeInstances(k);
     const id = edgeId || ANON_EDGE;
-    if (!inst.has(id)) inst.set(id, t);
+    if (!inst.has(id)) inst.set(id, { t, ord: curOrd });
     commitEdge(k, wasAlive, t);
   };
 
@@ -522,9 +527,13 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
   const removeEdgeById = (k: string, edgeId: string, t: number) => {
     const wasAlive = isEdgeAlive(k);
     const inst = edgeInstances(k);
-    if (inst.has(edgeId)) inst.delete(edgeId);
-    else if (inst.has(ANON_EDGE)) inst.delete(ANON_EDGE);
-    else inst.clear();
+    const hit = inst.has(edgeId) ? edgeId : inst.has(ANON_EDGE) ? ANON_EDGE : undefined;
+    if (hit !== undefined) {
+      let rm = explicitlyRemoved.get(k);
+      if (!rm) explicitlyRemoved.set(k, (rm = []));
+      rm.push(inst.get(hit)!);
+      inst.delete(hit);
+    } else inst.clear();
     commitEdge(k, wasAlive, t);
   };
 
@@ -568,6 +577,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
   const flushSynthetic = (upTo: number) => {
     while (si < synthNodes.length && synthNodes[si].t <= upTo) {
       const s = synthNodes[si++];
+      curOrd++;
       nodeBase.set(s.node.id, s.node);
       if (s.approximateUntil > s.t) approxUntil.set(s.node.id, s.approximateUntil);
       pushNode(s.node.id, s.t, s.val);
@@ -575,6 +585,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     }
     while (sei < synthEdges.length && synthEdges[sei].t <= upTo) {
       const s = synthEdges[sei++];
+      curOrd++;
       addEdge(s.source, s.target, s.t);
       diagnostics.synthetic++;
     }
@@ -584,6 +595,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
     // 合成された作成は同時刻のイベントより先に適用する
     flushSynthetic(ev.t);
     const t = ev.t;
+    curOrd++;
 
     switch (ev.kind) {
       case 'nodeSnapshot': {
@@ -612,11 +624,13 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
         }
         if (ev.origin === 'restore') {
           // バイパス削除の逆操作: s→X と X→t が戻るなら、X の削除と同時に作られた s→t の実体だけを消す。
-          // （delete_edge を記録しない旧い Undo の履歴向け。現行の Undo は delete_edge で消し済みなので何もしない。
-          //   X の削除より前からある同じ端点のエッジは残す）
+          // - 現行の Undo は、バイパスエッジを ID 指定の delete_edge で消してから restore_nodes を記録する。
+          //   バイパスの実体（下の条件に当たる実体）が delete_edge で消し済みなら、記録された逆操作に任せて何もしない。
+          // - delete_edge を記録しない旧い Undo の履歴では推測で消す。対象は「X の削除と同じ時刻に、
+          //   イベント順で X の削除より後に作られた」実体だけ。同じミリ秒でも削除前からあるエッジは残す。
           for (const x of restored) {
-            const deletedAt = nodeDeletedAt.get(x);
-            if (deletedAt === undefined) continue;
+            const deleted = nodeDeletedAt.get(x);
+            if (deleted === undefined) continue;
             const ins = restoredEdges.filter((e) => e.target === x).map((e) => e.source);
             const outs = restoredEdges.filter((e) => e.source === x).map((e) => e.target);
             for (const s of ins) {
@@ -624,9 +638,11 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
                 const k = edgeKey(s, tg);
                 const inst = edgeInst.get(k);
                 if (!inst) continue;
+                const isBypass = (added: EdgeInstance) => added.t === deleted.t && added.ord > deleted.ord;
+                if (explicitlyRemoved.get(k)?.some(isBypass)) continue;
                 const wasAlive = isEdgeAlive(k);
-                for (const [id, addedAt] of Array.from(inst)) {
-                  if (addedAt === deletedAt) inst.delete(id);
+                for (const [id, added] of Array.from(inst)) {
+                  if (isBypass(added)) inst.delete(id);
                 }
                 commitEdge(k, wasAlive, t);
               }
@@ -652,7 +668,7 @@ export function buildTimelineIndex(input: BuildTimelineInput): TimelineIndex {
       case 'nodeDelete':
         for (const id of ev.nodeIds) {
           updateNode(id, t, (prev) => ({ ...prev, alive: false }));
-          nodeDeletedAt.set(id, t);
+          nodeDeletedAt.set(id, { t, ord: curOrd });
           killEdgesOf(id, t);
         }
         break;
