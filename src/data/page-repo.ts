@@ -278,7 +278,11 @@ export async function importPageJSON(jsonContent: string): Promise<string> {
     // 画像データがある場合は復元
     if (node.media.hasImage && node.media.imageRef) {
       const oldImgRef = node.media.imageRef;
-      const matchingImg = data.images?.find((img: any) => img.id === oldImgRef);
+      const matchingImg = data.images?.find((img: any) => img.id === oldImgRef)
+        // 旧エクスポートではノードに表示用 Blob URL が残っている。
+        ?? (typeof oldImgRef === 'string' && oldImgRef.startsWith('blob:')
+          ? data.images?.find((img: any) => img.id === `img-${node.id}`)
+          : undefined);
       if (matchingImg) {
         const newImgRef = `img-${newNodeId}`;
         newMedia.imageRef = newImgRef;
