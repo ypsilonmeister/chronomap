@@ -150,13 +150,13 @@ export class ExportImportController {
 
       this.setButtonLoading(true);
 
-      const nodes = state.nodes;
+      const nodes = [...state.nodes];
       const edges = state.edges;
       const histories = await getHistoryByPage(pageId);
 
       // Gather images
       const images: Array<{ id: string; data: string }> = [];
-      for (const node of nodes) {
+      for (const [index, node] of nodes.entries()) {
         if (node.media.hasImage && node.media.imageRef) {
           // We persistent store images under id: `img-${node.id}`
           const persistentImageId = `img-${node.id}`;
@@ -164,6 +164,7 @@ export class ExportImportController {
           if (blob) {
             const base64 = await this.blobToBase64(blob);
             images.push({ id: persistentImageId, data: base64 });
+            nodes[index] = { ...node, media: { ...node.media, imageRef: persistentImageId } };
           }
         }
       }
