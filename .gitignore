@@ -6,3 +6,4 @@ dist
 .DS_Store
 *.suo
 *.user
+bench/results/
